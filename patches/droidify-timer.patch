@@ -1350,3 +1350,13 @@ index 0000000..acccf44
 +        assertNull(parseHoursMinutes("1", "x"))
 +    }
 +}
+diff --git a/app/src/test/resources/robolectric.properties b/app/src/test/resources/robolectric.properties
+index 2e654df..8a89301 100644
+--- a/app/src/test/resources/robolectric.properties
++++ b/app/src/test/resources/robolectric.properties
+@@ -3,3 +3,5 @@
+ sdk=34
+ # Use LEGACY resource mode for faster test execution
+ resourceQualifiers=w360dp-h640dp-xxhdpi
++# Prevent Droidify.onCreate background coroutines from leaking exceptions into Robolectric unit tests
++application=android.app.Application
