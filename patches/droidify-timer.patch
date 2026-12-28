@@ -1,26 +1,21 @@
 diff --git a/app/build.gradle.kts b/app/build.gradle.kts
-index f68d972..69df6ec 100644
+index eb80c4d8f75a043c55d4cca8400d99bfce6472b5..7c2a512f5e743bacd895c51983ffbc7d35a5cffb 100644
 --- a/app/build.gradle.kts
 +++ b/app/build.gradle.kts
-@@ -18,7 +18,7 @@ android {
-     }
- 
-     defaultConfig {
--        applicationId = "com.looker.droidify"
-+        applicationId = "com.looker.droidify.timer"
-         minSdk = 23
-         versionName = "0.7.8"
-         versionCode = 780
-@@ -185,3 +185,16 @@ task("detectAndroidLocals") {
+@@ -186,3 +186,20 @@ task("detectAndroidLocals") {
      android.defaultConfig.buildConfigField("String[]", "DETECTED_LOCALES", langsListString)
  }
  tasks.preBuild.dependsOn("detectAndroidLocals")
 +
-+// Timer patch: optional overrides injected by the patcher CI, e.g.
-+// ./gradlew assembleRelease -PpatchVersionCode=78000 -PpatchVersionName=0.7.8-patch-v0.1.0
++// Timer patch: keep defaultConfig untouched so upstream version bumps apply cleanly.
++// Optional overrides injected by the patcher CI, e.g.
++// ./gradlew assembleRelease -PpatchVersionCode=79000 -PpatchVersionName=0.7.9-patch-v0.2.0
 +val patchVersionCode = providers.gradleProperty("patchVersionCode").orNull?.toInt()
 +val patchVersionName = providers.gradleProperty("patchVersionName").orNull
 +androidComponents {
++    finalizeDsl { extension ->
++        extension.defaultConfig.applicationId = "com.looker.droidify.timer"
++    }
 +    onVariants { variant ->
 +        variant.outputs.forEach { output ->
 +            patchVersionCode?.let { output.versionCode.set(it) }
@@ -29,7 +24,7 @@ index f68d972..69df6ec 100644
 +    }
 +}
 diff --git a/app/src/main/kotlin/com/looker/droidify/Droidify.kt b/app/src/main/kotlin/com/looker/droidify/Droidify.kt
-index f7b7365..5e6e43c 100644
+index a705a246c7d9eb6f565820ae5e946e5e9bf55d26..1946b292bf3569408b1f781c0e0c19f1eafc9065 100644
 --- a/app/src/main/kotlin/com/looker/droidify/Droidify.kt
 +++ b/app/src/main/kotlin/com/looker/droidify/Droidify.kt
 @@ -31,6 +31,7 @@ import com.looker.droidify.utility.common.cache.Cache
@@ -40,16 +35,7 @@ index f7b7365..5e6e43c 100644
  import com.looker.droidify.work.CleanUpWorker
  import dagger.hilt.android.HiltAndroidApp
  import okhttp3.OkHttpClient
-@@ -39,6 +40,8 @@ import kotlinx.coroutines.Dispatchers
- import kotlinx.coroutines.SupervisorJob
- import kotlinx.coroutines.cancel
- import kotlinx.coroutines.flow.collectIndexed
-+import kotlinx.coroutines.flow.combine
-+import kotlinx.coroutines.flow.distinctUntilChangedBy
- import kotlinx.coroutines.flow.drop
- import kotlinx.coroutines.launch
- import javax.inject.Inject
-@@ -119,10 +122,19 @@ class Droidify : Application(), SingletonImageLoader.Factory, Configuration.Prov
+@@ -119,10 +120,21 @@ class Droidify : Application(), SingletonImageLoader.Factory, Configuration.Prov
                  }
              }
              launch {
@@ -57,27 +43,61 @@ index f7b7365..5e6e43c 100644
 -                    // Don't update sync job on initial collect
 -                    SyncService.Job.schedule(applicationContext, index > 0, syncMode)
 -                }
-+                combine(
-+                    settingsRepository.get { autoSync },
-+                    settingsRepository.get { syncInterval },
-+                ) { syncMode, syncInterval -> syncMode to syncInterval }
++                settingsRepository.get { autoSync to syncInterval }
 +                    .collectIndexed { index, (syncMode, syncInterval) ->
 +                        // Don't update sync job on initial collect
 +                        SyncService.Job.schedule(applicationContext, index > 0, syncMode, syncInterval)
 +                    }
 +            }
 +            launch {
-+                settingsRepository.data
-+                    .distinctUntilChangedBy { AutoUpdateWorker.scheduleKey(it) }
-+                    .collect { AutoUpdateWorker.scheduleOrCancel(applicationContext, it) }
++                settingsRepository.get { AutoUpdateWorker.scheduleKey(this) }
++                    .collectIndexed { index, schedule ->
++                        AutoUpdateWorker.scheduleOrCancel(
++                            context = applicationContext,
++                            schedule = schedule,
++                            force = index > 0,
++                        )
++                    }
              }
              launch {
                  settingsRepository.get { cleanUpInterval }.collect {
+@@ -139,6 +151,7 @@ class Droidify : Application(), SingletonImageLoader.Factory, Configuration.Prov
+     override val workManagerConfiguration: Configuration
+         get() = Configuration.Builder()
+             .setWorkerFactory(workerFactory)
++            .setJobSchedulerJobIdRange(10_000, 19_999)
+             .build()
+ 
+     override fun newImageLoader(context: PlatformContext): ImageLoader {
 diff --git a/app/src/main/kotlin/com/looker/droidify/compose/settings/SettingsScreen.kt b/app/src/main/kotlin/com/looker/droidify/compose/settings/SettingsScreen.kt
-index bd3acbe..63f357a 100644
+index 676e9ca12d79531059cdd5936ed3407fdad1cd8a..6618004e4a3375873f243ae4d10d65baacc43074 100644
 --- a/app/src/main/kotlin/com/looker/droidify/compose/settings/SettingsScreen.kt
 +++ b/app/src/main/kotlin/com/looker/droidify/compose/settings/SettingsScreen.kt
-@@ -30,16 +30,19 @@ import com.looker.droidify.compose.settings.SettingsViewModel.Companion.cleanUpI
+@@ -9,19 +9,22 @@ import androidx.compose.foundation.layout.fillMaxSize
+ import androidx.compose.foundation.layout.padding
+ import androidx.compose.foundation.lazy.LazyColumn
+ import androidx.compose.material3.ExperimentalMaterial3Api
++import androidx.compose.material3.MaterialTheme
+ import androidx.compose.material3.Scaffold
+ import androidx.compose.material3.SnackbarHost
+ import androidx.compose.material3.Text
+ import androidx.compose.material3.TopAppBar
+ import androidx.compose.runtime.Composable
+-import androidx.compose.runtime.LaunchedEffect
+ import androidx.compose.runtime.getValue
+ import androidx.compose.runtime.remember
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.res.pluralStringResource
+ import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.unit.dp
+ import androidx.core.net.toUri
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.compose.LifecycleEventEffect
+ import androidx.lifecycle.compose.collectAsStateWithLifecycle
+ import com.looker.droidify.R
+ import com.looker.droidify.compose.components.BackButton
+@@ -29,16 +32,19 @@ import com.looker.droidify.compose.settings.SettingsViewModel.Companion.cleanUpI
  import com.looker.droidify.compose.settings.SettingsViewModel.Companion.localeCodesList
  import com.looker.droidify.compose.settings.components.ActionSettingItem
  import com.looker.droidify.compose.settings.components.CustomButtonsSettingItem
@@ -97,16 +117,27 @@ index bd3acbe..63f357a 100644
  import com.looker.droidify.utility.common.SdkCheck
  import com.looker.droidify.utility.common.extension.getPackageInfoCompat
  import com.looker.droidify.utility.common.extension.openLink
-@@ -129,7 +132,7 @@ fun SettingsScreen(
+@@ -70,7 +76,7 @@ fun SettingsScreen(
+     val customButtons by viewModel.customButtons.collectAsStateWithLifecycle()
+     val isBackgroundAllowed by viewModel.isBackgroundAllowed.collectAsStateWithLifecycle()
+ 
+-    LaunchedEffect(Unit) {
++    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+         viewModel.updateBackgroundAccessState(context.isIgnoreBatteryEnabled())
+     }
+ 
+@@ -130,7 +136,9 @@ fun SettingsScreen(
                  .fillMaxSize()
                  .padding(contentPadding),
          ) {
 -            if (!isBackgroundAllowed && settings.autoSync != AutoSync.NEVER) {
-+            if (!isBackgroundAllowed && (settings.autoSync != AutoSync.NEVER || settings.autoUpdateMode == AutoUpdateMode.SCHEDULED)) {
++            if (!isBackgroundAllowed &&
++                (settings.autoSync != AutoSync.NEVER || settings.autoUpdateMode == AutoUpdateMode.SCHEDULED)
++            ) {
                  item {
                      WarningBanner(
                          title = stringResource(R.string.require_background_access),
-@@ -181,14 +184,47 @@ fun SettingsScreen(
+@@ -182,14 +190,57 @@ fun SettingsScreen(
              item { SettingHeader(title = stringResource(R.string.updates)) }
  
              item {
@@ -154,12 +185,22 @@ index bd3acbe..63f357a 100644
 +                        onCheckedChange = viewModel::setAutoUpdateIdle,
 +                    )
 +                }
++
++                item {
++                    SettingNote(text = stringResource(R.string.auto_update_battery_note))
++                }
++
++                if (settings.autoSync == AutoSync.NEVER) {
++                    item {
++                        SettingNote(text = stringResource(R.string.auto_update_sync_never_note))
++                    }
++                }
 +            }
 +
              item {
                  SwitchSettingItem(
                      title = stringResource(R.string.notify_about_updates),
-@@ -234,6 +270,15 @@ fun SettingsScreen(
+@@ -235,6 +286,15 @@ fun SettingsScreen(
                  )
              }
  
@@ -175,7 +216,7 @@ index bd3acbe..63f357a 100644
              item {
                  CleanUpIntervalSetting(
                      selectedInterval = settings.cleanUpInterval,
-@@ -459,6 +504,46 @@ private fun AutoSyncSetting(
+@@ -458,6 +518,56 @@ private fun AutoSyncSetting(
      )
  }
  
@@ -212,10 +253,20 @@ index bd3acbe..63f357a 100644
 +        onValueSelected = onNetworkSelected,
 +        valueToString = { network ->
 +            when (network) {
-+                UpdateNetwork.WIFI_ONLY -> stringResource(R.string.only_on_wifi)
++                UpdateNetwork.WIFI_ONLY -> stringResource(R.string.unmetered_network)
 +                UpdateNetwork.ANY -> stringResource(R.string.any_network)
 +            }
 +        },
++    )
++}
++
++@Composable
++private fun SettingNote(text: String) {
++    Text(
++        text = text,
++        style = MaterialTheme.typography.bodySmall,
++        color = MaterialTheme.colorScheme.onSurfaceVariant,
++        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
 +    )
 +}
 +
@@ -223,7 +274,7 @@ index bd3acbe..63f357a 100644
  private fun CleanUpIntervalSetting(
      selectedInterval: Duration,
 diff --git a/app/src/main/kotlin/com/looker/droidify/compose/settings/SettingsViewModel.kt b/app/src/main/kotlin/com/looker/droidify/compose/settings/SettingsViewModel.kt
-index afdc756..3e9f4e0 100644
+index 35be844d4431663e5cad4989d17f1b4f006ee109..d7e60d40bd44d490465215b8c188b791f4831901 100644
 --- a/app/src/main/kotlin/com/looker/droidify/compose/settings/SettingsViewModel.kt
 +++ b/app/src/main/kotlin/com/looker/droidify/compose/settings/SettingsViewModel.kt
 @@ -18,11 +18,13 @@ import com.looker.droidify.datastore.CustomButtonRepository
@@ -240,12 +291,14 @@ index afdc756..3e9f4e0 100644
  import com.looker.droidify.installer.installers.initSui
  import com.looker.droidify.installer.installers.isMagiskGranted
  import com.looker.droidify.installer.installers.isShizukuAlive
-@@ -104,6 +106,42 @@ class SettingsViewModel @Inject constructor(
+@@ -98,9 +100,39 @@ class SettingsViewModel @Inject constructor(
          }
      }
  
+-    fun setAutoUpdate(enabled: Boolean) {
 +    fun setAutoUpdateMode(mode: AutoUpdateMode) {
-+        viewModelScope.launch {
+         viewModelScope.launch {
+-            settingsRepository.setAutoUpdate(enabled)
 +            settingsRepository.setAutoUpdateMode(mode)
 +        }
 +    }
@@ -277,18 +330,15 @@ index afdc756..3e9f4e0 100644
 +    fun setSyncInterval(interval: Duration) {
 +        viewModelScope.launch {
 +            settingsRepository.setSyncInterval(interval)
-+        }
-+    }
-+
-     fun setNotifyUpdates(enabled: Boolean) {
-         viewModelScope.launch {
-             settingsRepository.enableNotifyUpdates(enabled)
+         }
+     }
+ 
 diff --git a/app/src/main/kotlin/com/looker/droidify/compose/settings/components/DurationSettingItem.kt b/app/src/main/kotlin/com/looker/droidify/compose/settings/components/DurationSettingItem.kt
 new file mode 100644
-index 0000000..9ef1981
+index 0000000000000000000000000000000000000000..1d76046dd07a80f5d40c280c2f5e41d341550b11
 --- /dev/null
 +++ b/app/src/main/kotlin/com/looker/droidify/compose/settings/components/DurationSettingItem.kt
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,167 @@
 +package com.looker.droidify.compose.settings.components
 +
 +import androidx.compose.foundation.clickable
@@ -315,16 +365,16 @@ index 0000000..9ef1981
 +import androidx.compose.ui.unit.dp
 +import com.looker.droidify.R
 +import com.looker.droidify.utility.common.extension.MIN_WORK_INTERVAL
++import com.looker.droidify.utility.common.extension.coerceToWorkInterval
 +import com.looker.droidify.utility.common.extension.formatHoursMinutes
 +import com.looker.droidify.utility.common.extension.parseHoursMinutes
 +import kotlin.time.Duration
 +
-+private const val MAX_HOURS_DIGITS = 3
-+private const val MAX_MINUTES_DIGITS = 2
++private const val MAX_INPUT_LENGTH = 12
 +
 +/**
 + * Setting row showing a periodic interval (e.g. "Every 2 h 30") which opens a dialog to edit
-+ * it in hours + minutes. Intervals shorter than [MIN_WORK_INTERVAL] are rejected.
++ * it in hours + minutes. Intervals shorter than [MIN_WORK_INTERVAL] or invalid inputs are rejected.
 + */
 +@Composable
 +fun DurationSettingItem(
@@ -383,9 +433,10 @@ index 0000000..9ef1981
 +    onConfirm: (Duration) -> Unit,
 +    onDismiss: () -> Unit,
 +) {
-+    var hours by rememberSaveable { mutableStateOf(initialValue.inWholeHours.toString()) }
++    val clampedInitial = initialValue.coerceToWorkInterval()
++    var hours by rememberSaveable { mutableStateOf(clampedInitial.inWholeHours.toString()) }
 +    var minutes by rememberSaveable {
-+        mutableStateOf((initialValue.inWholeMinutes % 60).toString())
++        mutableStateOf((clampedInitial.inWholeMinutes % 60).toString())
 +    }
 +    val parsed = parseHoursMinutes(hours, minutes)
 +    val isValid = parsed != null && parsed >= MIN_WORK_INTERVAL
@@ -404,7 +455,7 @@ index 0000000..9ef1981
 +                    OutlinedTextField(
 +                        value = hours,
 +                        onValueChange = { value ->
-+                            hours = value.filter { it.isDigit() }.take(MAX_HOURS_DIGITS)
++                            hours = value.take(MAX_INPUT_LENGTH)
 +                        },
 +                        label = { Text(text = stringResource(R.string.duration_hours)) },
 +                        isError = errorText != null,
@@ -418,7 +469,7 @@ index 0000000..9ef1981
 +                    OutlinedTextField(
 +                        value = minutes,
 +                        onValueChange = { value ->
-+                            minutes = value.filter { it.isDigit() }.take(MAX_MINUTES_DIGITS)
++                            minutes = value.take(MAX_INPUT_LENGTH)
 +                        },
 +                        label = { Text(text = stringResource(R.string.duration_minutes)) },
 +                        isError = errorText != null,
@@ -456,10 +507,10 @@ index 0000000..9ef1981
 +    )
 +}
 diff --git a/app/src/main/kotlin/com/looker/droidify/datastore/PreferenceSettingsRepository.kt b/app/src/main/kotlin/com/looker/droidify/datastore/PreferenceSettingsRepository.kt
-index 02907e4..058b906 100644
+index 9327eb4497189c11f2c7524388a2277c13e5b27d..0d710abfbc3177869b196c15f9364f0d4d335f79 100644
 --- a/app/src/main/kotlin/com/looker/droidify/datastore/PreferenceSettingsRepository.kt
 +++ b/app/src/main/kotlin/com/looker/droidify/datastore/PreferenceSettingsRepository.kt
-@@ -13,13 +13,16 @@ import androidx.datastore.preferences.core.longPreferencesKey
+@@ -13,18 +13,22 @@ import androidx.datastore.preferences.core.longPreferencesKey
  import androidx.datastore.preferences.core.stringPreferencesKey
  import androidx.datastore.preferences.core.stringSetPreferencesKey
  import com.looker.droidify.datastore.model.AutoSync
@@ -474,17 +525,15 @@ index 02907e4..058b906 100644
  import com.looker.droidify.utility.common.Exporter
 +import com.looker.droidify.utility.common.extension.coerceToWorkInterval
  import com.looker.droidify.utility.common.extension.updateAsMutable
- import kotlinx.coroutines.flow.Flow
- import kotlinx.coroutines.flow.catch
-@@ -29,6 +32,7 @@ import java.util.*
+ import java.util.*
  import kotlin.time.Clock
  import kotlin.time.Duration
  import kotlin.time.Duration.Companion.hours
 +import kotlin.time.Duration.Companion.minutes
- import kotlin.time.ExperimentalTime
  import kotlin.time.Instant
- 
-@@ -119,11 +123,34 @@ class PreferenceSettingsRepository(
+ import kotlinx.coroutines.flow.Flow
+ import kotlinx.coroutines.flow.catch
+@@ -117,11 +121,34 @@ class PreferenceSettingsRepository(
      }
  
      override suspend fun setAutoUpdate(allow: Boolean) =
@@ -500,8 +549,8 @@ index 02907e4..058b906 100644
 +    override suspend fun setAutoUpdateMode(mode: AutoUpdateMode) {
 +        dataStore.edit { preferences ->
 +            preferences[AUTO_UPDATE_MODE] = mode.name
-+            // Keep the legacy flag in sync for code relying on Settings.autoUpdate
-+            preferences[AUTO_UPDATE] = mode != AutoUpdateMode.OFF
++            // Mirror AFTER_SYNC only so legacy readers / exports from SCHEDULED stay safe
++            preferences[AUTO_UPDATE] = mode == AutoUpdateMode.AFTER_SYNC
 +        }
 +    }
 +
@@ -520,19 +569,19 @@ index 02907e4..058b906 100644
      override suspend fun setSortOrder(sortOrder: SortOrder) =
          SORT_ORDER.update(sortOrder.name)
  
-@@ -233,7 +260,9 @@ class PreferenceSettingsRepository(
+@@ -231,7 +258,9 @@ class PreferenceSettingsRepository(
          val ignoreSignature = preferences[IGNORE_SIGNATURE] ?: false
          val theme = Theme.valueOf(preferences[THEME] ?: Theme.SYSTEM.name)
          val dynamicTheme = preferences[DYNAMIC_THEME] ?: false
 -        val autoUpdate = preferences[AUTO_UPDATE] ?: false
 +        val autoUpdateMode =
 +            AutoUpdateMode.resolve(preferences[AUTO_UPDATE_MODE], preferences[AUTO_UPDATE])
-+        val autoUpdate = autoUpdateMode != AutoUpdateMode.OFF
++        val autoUpdate = autoUpdateMode == AutoUpdateMode.AFTER_SYNC
          val autoSync = AutoSync.valueOf(preferences[AUTO_SYNC] ?: AutoSync.WIFI_ONLY.name)
          val sortOrder = SortOrder.valueOf(preferences[SORT_ORDER] ?: SortOrder.UPDATED.name)
          val type = ProxyType.valueOf(preferences[PROXY_TYPE] ?: ProxyType.DIRECT.name)
-@@ -252,6 +281,14 @@ class PreferenceSettingsRepository(
-         val deleteApkOnInstall = preferences[DELETE_APK_ON_INSTALL] ?: false
+@@ -250,6 +279,14 @@ class PreferenceSettingsRepository(
+         val deleteApkOnInstall = preferences[DELETE_APK_ON_INSTALL] ?: true
          val downloadStatisticsEnabled = preferences[DOWNLOAD_STATISTICS_ENABLED] ?: true
          val reproducibilityLogsEnabled = preferences[REPRODUCIBILITY_LOGS_ENABLED] ?: true
 +        val syncInterval =
@@ -546,7 +595,7 @@ index 02907e4..058b906 100644
  
          return Settings(
              language = language,
-@@ -278,6 +315,12 @@ class PreferenceSettingsRepository(
+@@ -276,6 +313,12 @@ class PreferenceSettingsRepository(
              deleteApkOnInstall = deleteApkOnInstall,
              dlStatsEnabled = downloadStatisticsEnabled,
              rbLogsEnabled = reproducibilityLogsEnabled,
@@ -559,7 +608,7 @@ index 02907e4..058b906 100644
          )
      }
  
-@@ -314,6 +357,10 @@ class PreferenceSettingsRepository(
+@@ -312,6 +355,10 @@ class PreferenceSettingsRepository(
          val LEGACY_INSTALLER_COMPONENT_TYPE =
              stringPreferencesKey("key_legacy_installer_component_type")
          val ENABLED_REPO_IDS = stringSetPreferencesKey("key_enabled_repo_ids")
@@ -570,7 +619,7 @@ index 02907e4..058b906 100644
  
          // Enums
          val THEME = stringPreferencesKey("key_theme")
-@@ -321,6 +368,8 @@ class PreferenceSettingsRepository(
+@@ -319,6 +366,8 @@ class PreferenceSettingsRepository(
          val AUTO_SYNC = stringPreferencesKey("key_auto_sync")
          val SORT_ORDER = stringPreferencesKey("key_sort_order")
          val PROXY_TYPE = stringPreferencesKey("key_proxy_type")
@@ -579,7 +628,7 @@ index 02907e4..058b906 100644
  
          fun MutablePreferences.setting(settings: Settings): Preferences {
              set(LANGUAGE, settings.language)
-@@ -354,7 +403,6 @@ class PreferenceSettingsRepository(
+@@ -352,7 +401,6 @@ class PreferenceSettingsRepository(
                  null -> {}
              }
              set(INSTALLER_TYPE, settings.installerType.name)
@@ -587,30 +636,26 @@ index 02907e4..058b906 100644
              set(AUTO_SYNC, settings.autoSync.name)
              set(SORT_ORDER, settings.sortOrder.name)
              set(PROXY_TYPE, settings.proxy.type.name)
-@@ -371,6 +419,18 @@ class PreferenceSettingsRepository(
+@@ -369,6 +417,14 @@ class PreferenceSettingsRepository(
              set(DELETE_APK_ON_INSTALL, settings.deleteApkOnInstall)
              set(DOWNLOAD_STATISTICS_ENABLED, settings.dlStatsEnabled)
              set(REPRODUCIBILITY_LOGS_ENABLED, settings.rbLogsEnabled)
-+            set(SYNC_INTERVAL, settings.syncInterval.coerceToWorkInterval().inWholeMinutes)
-+            // Settings without autoUpdateMode (old backups / proto datastore) derive it from autoUpdate
-+            val autoUpdateMode = settings.withConsistentAutoUpdate().autoUpdateMode
-+            set(AUTO_UPDATE_MODE, autoUpdateMode.name)
-+            set(AUTO_UPDATE, autoUpdateMode != AutoUpdateMode.OFF)
-+            set(
-+                AUTO_UPDATE_INTERVAL,
-+                settings.autoUpdateInterval.coerceToWorkInterval().inWholeMinutes,
-+            )
-+            set(AUTO_UPDATE_NETWORK, settings.autoUpdateNetwork.name)
-+            set(AUTO_UPDATE_CHARGING, settings.autoUpdateCharging)
-+            set(AUTO_UPDATE_IDLE, settings.autoUpdateIdle)
++            val normalized = settings.withConsistentAutoUpdate()
++            set(SYNC_INTERVAL, normalized.syncInterval.inWholeMinutes)
++            set(AUTO_UPDATE_MODE, normalized.autoUpdateMode.name)
++            set(AUTO_UPDATE, normalized.autoUpdate)
++            set(AUTO_UPDATE_INTERVAL, normalized.autoUpdateInterval.inWholeMinutes)
++            set(AUTO_UPDATE_NETWORK, normalized.autoUpdateNetwork.name)
++            set(AUTO_UPDATE_CHARGING, normalized.autoUpdateCharging)
++            set(AUTO_UPDATE_IDLE, normalized.autoUpdateIdle)
              return this.toPreferences()
          }
      }
 diff --git a/app/src/main/kotlin/com/looker/droidify/datastore/Settings.kt b/app/src/main/kotlin/com/looker/droidify/datastore/Settings.kt
-index bcd3769..0df489d 100644
+index 4789c32924b2d3ec326366cde8bea38930eaafb2..cb92c14a2a37e68dd21a1a5cb680aa574e0c13e7 100644
 --- a/app/src/main/kotlin/com/looker/droidify/datastore/Settings.kt
 +++ b/app/src/main/kotlin/com/looker/droidify/datastore/Settings.kt
-@@ -2,11 +2,13 @@ package com.looker.droidify.datastore
+@@ -2,12 +2,26 @@ package com.looker.droidify.datastore
  
  import androidx.datastore.core.Serializer
  import com.looker.droidify.datastore.model.AutoSync
@@ -621,11 +666,37 @@ index bcd3769..0df489d 100644
  import com.looker.droidify.datastore.model.SortOrder
  import com.looker.droidify.datastore.model.Theme
 +import com.looker.droidify.datastore.model.UpdateNetwork
- import kotlinx.serialization.Contextual
- import kotlinx.serialization.ExperimentalSerializationApi
- import kotlinx.serialization.Serializable
-@@ -50,8 +52,28 @@ data class Settings(
-     val deleteApkOnInstall: Boolean = false,
++import com.looker.droidify.utility.common.extension.coerceToWorkInterval
++import kotlinx.serialization.Contextual
++import kotlinx.serialization.ExperimentalSerializationApi
++import kotlinx.serialization.Serializable
++import kotlinx.serialization.SerializationException
++import kotlinx.serialization.descriptors.elementNames
++import kotlinx.serialization.json.Json
++import kotlinx.serialization.json.JsonElement
++import kotlinx.serialization.json.JsonObject
++import kotlinx.serialization.json.decodeFromJsonElement
++import kotlinx.serialization.json.encodeToStream
+ import kotlinx.serialization.json.okio.decodeFromBufferedSource
++import okio.BufferedSource
+ import okio.buffer
+ import okio.source
+ import java.io.IOException
+@@ -16,12 +30,6 @@ import java.io.OutputStream
+ import kotlin.time.Duration
+ import kotlin.time.Duration.Companion.hours
+ import kotlin.time.Instant
+-import kotlinx.serialization.Contextual
+-import kotlinx.serialization.ExperimentalSerializationApi
+-import kotlinx.serialization.Serializable
+-import kotlinx.serialization.SerializationException
+-import kotlinx.serialization.json.Json
+-import kotlinx.serialization.json.encodeToStream
+ 
+ @Serializable
+ data class Settings(
+@@ -50,8 +58,61 @@ data class Settings(
+     val deleteApkOnInstall: Boolean = true,
      val dlStatsEnabled: Boolean = true,
      val rbLogsEnabled: Boolean = true,
 +    val syncInterval: Duration = 12.hours,
@@ -636,25 +707,84 @@ index bcd3769..0df489d 100644
 +    val autoUpdateIdle: Boolean = false,
  )
  
++private val recognizedSettingsKeys: Set<String> by lazy {
++    Settings.serializer().descriptor.elementNames.toSet()
++}
++
 +/**
-+ * Keeps the legacy [Settings.autoUpdate] flag and [Settings.autoUpdateMode] consistent.
-+ * Settings created before [Settings.autoUpdateMode] existed (old backups, proto datastore)
-+ * only carry `autoUpdate = true`, which maps to [AutoUpdateMode.AFTER_SYNC].
++ * Keeps the legacy [Settings.autoUpdate] flag, [Settings.autoUpdateMode], and periodic work
++ * intervals consistent.
++ *
++ * When [hasExplicitMode] is `false`, settings created before [Settings.autoUpdateMode] existed
++ * (old backups, proto datastore) only carry `autoUpdate = true`, which maps to
++ * [AutoUpdateMode.AFTER_SYNC]. When [hasExplicitMode] is `true`, [Settings.autoUpdateMode] is
++ * respected verbatim (e.g. `OFF` stays `OFF` even if `autoUpdate` was `true`).
++ *
++ * The legacy `autoUpdate` boolean is always normalized to `autoUpdateMode == AFTER_SYNC`
++ * so exporting from `SCHEDULED` does not unexpectedly enable `AFTER_SYNC` on official Droid-ify.
 + */
-+fun Settings.withConsistentAutoUpdate(): Settings {
-+    val mode = if (autoUpdate && autoUpdateMode == AutoUpdateMode.OFF) {
++fun Settings.withConsistentAutoUpdate(hasExplicitMode: Boolean = false): Settings {
++    val mode = if (!hasExplicitMode && autoUpdate && autoUpdateMode == AutoUpdateMode.OFF) {
 +        AutoUpdateMode.AFTER_SYNC
 +    } else {
 +        autoUpdateMode
 +    }
-+    return copy(autoUpdateMode = mode, autoUpdate = mode != AutoUpdateMode.OFF)
++    return copy(
++        autoUpdateMode = mode,
++        autoUpdate = mode == AutoUpdateMode.AFTER_SYNC,
++        syncInterval = syncInterval.coerceToWorkInterval(),
++        autoUpdateInterval = autoUpdateInterval.coerceToWorkInterval(),
++    )
++}
++
++@OptIn(ExperimentalSerializationApi::class)
++internal fun decodeSettingsFromBufferedSource(
++    json: Json,
++    source: BufferedSource,
++    requireRecognizedKeys: Boolean,
++): Settings {
++    val element = json.decodeFromBufferedSource<JsonElement>(source)
++    val jsonObject = element as? JsonObject
++        ?: throw SerializationException("Settings JSON must be an object")
++    if (requireRecognizedKeys && jsonObject.keys.none { it in recognizedSettingsKeys }) {
++        throw SerializationException("Settings JSON contains no recognized keys")
++    }
++    val hasExplicitAutoUpdateMode = "autoUpdateMode" in jsonObject
++    val decoded = json.decodeFromJsonElement<Settings>(jsonObject)
++    return decoded.withConsistentAutoUpdate(hasExplicitMode = hasExplicitAutoUpdateMode)
 +}
 +
  @OptIn(ExperimentalSerializationApi::class)
  object SettingsSerializer : Serializer<Settings> {
  
+@@ -64,16 +125,23 @@ object SettingsSerializer : Serializer<Settings> {
+ 
+     override suspend fun readFrom(input: InputStream): Settings {
+         return try {
+-            json.decodeFromBufferedSource(input.source().buffer())
++            decodeSettingsFromBufferedSource(
++                json = json,
++                source = input.source().buffer(),
++                requireRecognizedKeys = false,
++            )
+         } catch (e: SerializationException) {
+             e.printStackTrace()
+             defaultValue
++        } catch (e: IllegalArgumentException) {
++            e.printStackTrace()
++            defaultValue
+         }
+     }
+ 
+     override suspend fun writeTo(t: Settings, output: OutputStream) {
+         try {
+-            json.encodeToStream(t, output)
++            json.encodeToStream(t.withConsistentAutoUpdate(hasExplicitMode = true), output)
+         } catch (e: SerializationException) {
+             e.printStackTrace()
+         } catch (e: IOException) {
 diff --git a/app/src/main/kotlin/com/looker/droidify/datastore/SettingsRepository.kt b/app/src/main/kotlin/com/looker/droidify/datastore/SettingsRepository.kt
-index 37099a2..d5c140a 100644
+index f11e63a4eacc955b65eeaea185da020d2241b7ab..84613bf58f4421a3161a13028c53e0dd29333957 100644
 --- a/app/src/main/kotlin/com/looker/droidify/datastore/SettingsRepository.kt
 +++ b/app/src/main/kotlin/com/looker/droidify/datastore/SettingsRepository.kt
 @@ -2,11 +2,13 @@ package com.looker.droidify.datastore
@@ -668,9 +798,9 @@ index 37099a2..d5c140a 100644
  import com.looker.droidify.datastore.model.SortOrder
  import com.looker.droidify.datastore.model.Theme
 +import com.looker.droidify.datastore.model.UpdateNetwork
+ import java.util.*
+ import kotlin.time.Duration
  import kotlinx.coroutines.flow.Flow
- import kotlinx.coroutines.flow.distinctUntilChanged
- import kotlinx.coroutines.flow.map
 @@ -45,6 +47,18 @@ interface SettingsRepository {
  
      suspend fun setAutoSync(autoSync: AutoSync)
@@ -690,9 +820,68 @@ index 37099a2..d5c140a 100644
      suspend fun setSortOrder(sortOrder: SortOrder)
  
      suspend fun setProxyType(proxyType: ProxyType)
+diff --git a/app/src/main/kotlin/com/looker/droidify/datastore/exporter/SettingsExporter.kt b/app/src/main/kotlin/com/looker/droidify/datastore/exporter/SettingsExporter.kt
+index 5f8867c29cb90b0b52c0305084bcd3b33f010953..725cb37e2043c78532017b4a02c3dd4109552027 100644
+--- a/app/src/main/kotlin/com/looker/droidify/datastore/exporter/SettingsExporter.kt
++++ b/app/src/main/kotlin/com/looker/droidify/datastore/exporter/SettingsExporter.kt
+@@ -3,6 +3,8 @@ package com.looker.droidify.datastore.exporter
+ import android.content.Context
+ import android.net.Uri
+ import com.looker.droidify.datastore.Settings
++import com.looker.droidify.datastore.decodeSettingsFromBufferedSource
++import com.looker.droidify.datastore.withConsistentAutoUpdate
+ import com.looker.droidify.utility.common.Exporter
+ import kotlinx.coroutines.CoroutineDispatcher
+ import kotlinx.coroutines.CoroutineScope
+@@ -13,7 +15,6 @@ import kotlinx.serialization.ExperimentalSerializationApi
+ import kotlinx.serialization.SerializationException
+ import kotlinx.serialization.json.Json
+ import kotlinx.serialization.json.encodeToStream
+-import kotlinx.serialization.json.okio.decodeFromBufferedSource
+ import okio.buffer
+ import okio.source
+ import java.io.IOException
+@@ -27,10 +28,11 @@ class SettingsExporter(
+ ) : Exporter<Settings> {
+ 
+     override suspend fun export(item: Settings, target: Uri) {
++        val normalized = item.withConsistentAutoUpdate(hasExplicitMode = true)
+         scope.launch(ioDispatcher) {
+             try {
+                 context.contentResolver.openOutputStream(target, "wt").use {
+-                    if (it != null) json.encodeToStream(item, it)
++                    if (it != null) json.encodeToStream(normalized, it)
+                 }
+             } catch (e: SerializationException) {
+                 e.printStackTrace()
+@@ -46,14 +48,21 @@ class SettingsExporter(
+         try {
+             context.contentResolver.openInputStream(target).use {
+                 checkNotNull(it) { "Null input stream for import file" }
+-                json.decodeFromBufferedSource(it.source().buffer())
++                decodeSettingsFromBufferedSource(
++                    json = json,
++                    source = it.source().buffer(),
++                    requireRecognizedKeys = true,
++                )
+             }
+         } catch (e: SerializationException) {
+             e.printStackTrace()
+-            throw IllegalStateException(e.message)
++            throw IllegalStateException(e.message, e)
++        } catch (e: IllegalArgumentException) {
++            e.printStackTrace()
++            throw IllegalStateException(e.message, e)
+         } catch (e: IOException) {
+             e.printStackTrace()
+-            throw IllegalStateException(e.message)
++            throw IllegalStateException(e.message, e)
+         }
+     }
+ }
 diff --git a/app/src/main/kotlin/com/looker/droidify/datastore/model/AutoUpdateMode.kt b/app/src/main/kotlin/com/looker/droidify/datastore/model/AutoUpdateMode.kt
 new file mode 100644
-index 0000000..f8319e5
+index 0000000000000000000000000000000000000000..f8319e593bd424fda76900a2c52b342a1676286e
 --- /dev/null
 +++ b/app/src/main/kotlin/com/looker/droidify/datastore/model/AutoUpdateMode.kt
 @@ -0,0 +1,22 @@
@@ -720,7 +909,7 @@ index 0000000..f8319e5
 +}
 diff --git a/app/src/main/kotlin/com/looker/droidify/datastore/model/UpdateNetwork.kt b/app/src/main/kotlin/com/looker/droidify/datastore/model/UpdateNetwork.kt
 new file mode 100644
-index 0000000..b62e51a
+index 0000000000000000000000000000000000000000..b62e51a682bf40ff95c2b04205cb5671b7eb21ae
 --- /dev/null
 +++ b/app/src/main/kotlin/com/looker/droidify/datastore/model/UpdateNetwork.kt
 @@ -0,0 +1,6 @@
@@ -730,8 +919,710 @@ index 0000000..b62e51a
 +    WIFI_ONLY,
 +    ANY,
 +}
+diff --git a/app/src/main/kotlin/com/looker/droidify/installer/InstallManager.kt b/app/src/main/kotlin/com/looker/droidify/installer/InstallManager.kt
+index e10d82eda9ae69ec8022aa1d7b08952692096d36..5834dce28bf67c9b68d8eec342155d430ae8841f 100644
+--- a/app/src/main/kotlin/com/looker/droidify/installer/InstallManager.kt
++++ b/app/src/main/kotlin/com/looker/droidify/installer/InstallManager.kt
+@@ -34,6 +34,7 @@ import kotlinx.coroutines.withContext
+ class InstallManager(
+     private val context: Context,
+     private val settingsRepository: SettingsRepository,
++    private val installerFactory: ((Settings) -> Installer)? = null,
+ ) {
+ 
+     private val installItems = Channel<InstallItem>()
+@@ -78,32 +79,35 @@ class InstallManager(
+                 }
+             }
+         }.consumeEach { item ->
+-            if (state.value.containsKey(item.packageName)) {
+-                updateState { put(item.packageName, InstallState.Installing) }
+-                notificationManager?.installNotification(
+-                    packageName = item.packageName.name,
+-                    notification = context.createInstallNotification(
+-                        appName = item.appName,
+-                        state = InstallState.Installing,
+-                    ),
+-                )
+-                val settings = settingsRepository.getInitial()
+-                val installer = currentInstaller(settings)
+-
+-                val result = try {
+-                    withContext(Dispatchers.IO) { installer.install(item) }
+-                } catch (e: CancellationException) {
+-                    throw e
+-                } catch (e: Exception) {
+-                    Log.e(
+-                        "InstallManager",
+-                        "Install failed for ${item.packageName.name}",
+-                        e,
++            try {
++                if (state.value.containsKey(item.packageName)) {
++                    updateState { put(item.packageName, InstallState.Installing) }
++                    notificationManager?.installNotification(
++                        packageName = item.packageName.name,
++                        notification = context.createInstallNotification(
++                            appName = item.appName,
++                            state = InstallState.Installing,
++                        ),
+                     )
+-                    InstallState.Failed
++                    val settings = settingsRepository.getInitial()
++                    val installer = currentInstaller(settings)
++
++                    val result = try {
++                        withContext(Dispatchers.IO) { installer.install(item) }
++                    } catch (e: CancellationException) {
++                        throw e
++                    } catch (e: Exception) {
++                        Log.e(
++                            "InstallManager",
++                            "Install failed for ${item.packageName.name}",
++                            e,
++                        )
++                        InstallState.Failed
++                    }
++                    notificationManager?.removeInstallNotification(item.packageName.name)
++                    updateState { put(item.packageName, result) }
+                 }
+-                notificationManager?.removeInstallNotification(item.packageName.name)
+-                updateState { put(item.packageName, result) }
++            } finally {
+                 currentQueue.remove(item.packageName.name)
+             }
+         }
+@@ -127,7 +131,7 @@ class InstallManager(
+     }
+ 
+     private fun currentInstaller(settings: Settings): Installer =
+-        when (settings.installerType) {
++        installerFactory?.invoke(settings) ?: when (settings.installerType) {
+             InstallerType.LEGACY -> LegacyInstaller(context, settings.legacyInstallerComponent)
+             InstallerType.SESSION -> SessionInstaller(context)
+             InstallerType.SHIZUKU -> ShizukuInstaller(context)
+diff --git a/app/src/main/kotlin/com/looker/droidify/service/DownloadService.kt b/app/src/main/kotlin/com/looker/droidify/service/DownloadService.kt
+index 98dd63b0ae62abb2bcf4f7278158019b0612d65b..8b52954dfead02b187c4674a1aa9efed324fabab 100644
+--- a/app/src/main/kotlin/com/looker/droidify/service/DownloadService.kt
++++ b/app/src/main/kotlin/com/looker/droidify/service/DownloadService.kt
+@@ -40,7 +40,7 @@ import com.looker.droidify.utility.common.cache.Cache
+ import com.looker.droidify.utility.common.createNotificationChannel
+ import com.looker.droidify.utility.common.extension.notificationManager
+ import com.looker.droidify.utility.common.extension.startForegroundSafe
+-import com.looker.droidify.utility.common.extension.startServiceCompat
++import com.looker.droidify.utility.common.extension.startServiceCompatSafe
+ import com.looker.droidify.utility.common.extension.stopForegroundCompat
+ import com.looker.droidify.utility.common.extension.toPendingIntent
+ import com.looker.droidify.utility.common.extension.updateAsMutable
+@@ -52,8 +52,13 @@ import java.io.File
+ import javax.inject.Inject
+ import kotlin.time.Duration.Companion.milliseconds
+ import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.CoroutineStart
++import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.FlowPreview
+ import kotlinx.coroutines.Job
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.currentCoroutineContext
++import kotlinx.coroutines.ensureActive
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.asStateFlow
+ import kotlinx.coroutines.flow.collectLatest
+@@ -61,15 +66,14 @@ import kotlinx.coroutines.flow.filter
+ import kotlinx.coroutines.flow.sample
+ import kotlinx.coroutines.flow.update
+ import kotlinx.coroutines.launch
+-import kotlinx.coroutines.sync.Mutex
+-import kotlinx.coroutines.sync.withLock
++import kotlinx.coroutines.withContext
+ import kotlinx.coroutines.yield
+ import com.looker.droidify.R.string as stringRes
+ 
+ @AndroidEntryPoint
+ class DownloadService : ConnectionService<DownloadService.Binder>() {
+     companion object {
+-        private const val ACTION_CANCEL = "${BuildConfig.APPLICATION_ID}.intent.action.CANCEL"
++        internal const val ACTION_CANCEL = "${BuildConfig.APPLICATION_ID}.intent.action.CANCEL"
+         private const val NOTIFICATION_UPDATE_SAMPLING = 400L
+     }
+ 
+@@ -116,6 +120,24 @@ class DownloadService : ConnectionService<DownloadService.Binder>() {
+                 )
+     }
+ 
++    data class EnqueueRequest(
++        val packageName: String,
++        val name: String,
++        val repository: Repository,
++        val release: Release,
++        val isUpdate: Boolean = false,
++    )
++
++    data class EnqueueBatchResult(
++        val cachedDispatched: Int = 0,
++        val downloadsQueued: Int = 0,
++        val skippedActive: Int = 0,
++        val foregroundDenied: Boolean = false,
++        val stoppedEarly: Boolean = false,
++    ) {
++        val totalHandled: Int get() = cachedDispatched + downloadsQueued + skippedActive
++    }
++
+     private val _downloadState = MutableStateFlow(DownloadState())
+ 
+     private class Task(
+@@ -132,13 +154,12 @@ class DownloadService : ConnectionService<DownloadService.Binder>() {
+ 
+     private data class CurrentTask(val task: Task, val lastState: State, val job: Job? = null)
+ 
++    private val stateLock = Any()
+     private var started = false
+     private var foregroundFailed = false
+     private val tasks = mutableListOf<Task>()
+     private var currentTask: CurrentTask? = null
+ 
+-    private val lock = Mutex()
+-
+     inner class Binder : android.os.Binder() {
+         val downloadState = _downloadState.asStateFlow()
+         fun enqueue(
+@@ -147,6 +168,7 @@ class DownloadService : ConnectionService<DownloadService.Binder>() {
+             repository: Repository,
+             release: Release,
+             isUpdate: Boolean = false,
++            skipIfActive: Boolean = false,
+         ) {
+             val task = Task(
+                 packageName = packageName,
+@@ -156,27 +178,152 @@ class DownloadService : ConnectionService<DownloadService.Binder>() {
+                 authentication = repository.authentication,
+                 isUpdate = isUpdate,
+             )
++            if (skipIfActive && synchronized(stateLock) { isPackageActiveLocked(packageName) }) {
++                return
++            }
+             if (Cache.getReleaseFile(this@DownloadService, release.cacheFileName).exists()) {
+-                lifecycleScope.launch { publishSuccess(task) }
++                lifecycleScope.launch {
++                    if (skipIfActive && synchronized(stateLock) { isPackageActiveLocked(packageName) }) {
++                        return@launch
++                    }
++                    if (validateCachedRelease(task)) {
++                        publishSuccess(task)
++                    } else {
++                        enqueueDownloadTask(task, skipIfActive = skipIfActive)
++                    }
++                }
+                 return
+             }
+-            cancelTasks(packageName)
+-            cancelCurrentTask(packageName)
+-            notificationManager?.cancel(
+-                task.notificationTag,
+-                Constants.NOTIFICATION_ID_DOWNLOADING,
+-            )
+-            tasks += task
+-            if (currentTask == null) {
+-                handleDownload()
+-            } else {
+-                updateCurrentQueue { add(packageName) }
++            enqueueDownloadTask(task, skipIfActive = skipIfActive)
++        }
++
++        /**
++         * Enqueues a batch of updates while checking cancellation and [canProceed] before each item.
++         *
++         * Active or already-queued downloads for the same package are skipped before inspecting
++         * cached files when [skipIfActive] is `true`. Cached APKs are validated with
++         * [validatePackage] before invoking [publishSuccess]; corrupted cached files are deleted
++         * and downloaded afresh.
++         */
++        suspend fun enqueueBatch(
++            requests: List<EnqueueRequest>,
++            skipIfActive: Boolean = true,
++            canProceed: suspend () -> Boolean = { true },
++        ): EnqueueBatchResult {
++            var cachedDispatched = 0
++            var downloadsQueued = 0
++            var skippedActive = 0
++
++            for (request in requests) {
++                currentCoroutineContext().ensureActive()
++                if (!canProceed()) {
++                    return EnqueueBatchResult(
++                        cachedDispatched = cachedDispatched,
++                        downloadsQueued = downloadsQueued,
++                        skippedActive = skippedActive,
++                        foregroundDenied = false,
++                        stoppedEarly = true,
++                    )
++                }
++
++                val task = Task(
++                    packageName = request.packageName,
++                    name = request.name,
++                    release = request.release,
++                    url = request.release.getDownloadUrl(request.repository),
++                    authentication = request.repository.authentication,
++                    isUpdate = request.isUpdate,
++                )
++
++                // Check active/queued package BEFORE cache lookup so concurrent downloads are never bypassed
++                if (skipIfActive && synchronized(stateLock) { isPackageActiveLocked(task.packageName) }) {
++                    skippedActive++
++                    continue
++                }
++
++                if (Cache.getReleaseFile(this@DownloadService, task.release.cacheFileName).exists()) {
++                    val cacheValid = validateCachedRelease(task)
++                    currentCoroutineContext().ensureActive()
++                    if (!canProceed()) {
++                        return EnqueueBatchResult(
++                            cachedDispatched = cachedDispatched,
++                            downloadsQueued = downloadsQueued,
++                            skippedActive = skippedActive,
++                            foregroundDenied = false,
++                            stoppedEarly = true,
++                        )
++                    }
++                    if (cacheValid) {
++                        if (skipIfActive && synchronized(stateLock) { isPackageActiveLocked(task.packageName) }) {
++                            skippedActive++
++                            continue
++                        }
++                        publishSuccess(task)
++                        cachedDispatched++
++                        continue
++                    }
++                }
++
++                val enqueueOutcome = withContext(Dispatchers.Main) {
++                    var shouldStart = false
++                    var skipped = false
++                    synchronized(stateLock) {
++                        if (skipIfActive && isPackageActiveLocked(task.packageName)) {
++                            skipped = true
++                        } else {
++                            if (!skipIfActive) {
++                                cancelTasksLocked(task.packageName)
++                                cancelCurrentTaskLocked(task.packageName)
++                            }
++                            notificationManager?.cancel(
++                                task.notificationTag,
++                                Constants.NOTIFICATION_ID_DOWNLOADING,
++                            )
++                            tasks += task
++                            if (currentTask == null) {
++                                shouldStart = true
++                            } else {
++                                updateCurrentQueue { add(task.packageName) }
++                            }
++                        }
++                    }
++                    when {
++                        skipped -> 0
++                        shouldStart -> if (handleDownload()) 1 else -1
++                        else -> 1
++                    }
++                }
++
++                when (enqueueOutcome) {
++                    0 -> skippedActive++
++                    1 -> downloadsQueued++
++                    else -> return EnqueueBatchResult(
++                        cachedDispatched = cachedDispatched,
++                        downloadsQueued = downloadsQueued,
++                        skippedActive = skippedActive,
++                        foregroundDenied = true,
++                    )
++                }
+             }
++
++            return EnqueueBatchResult(
++                cachedDispatched = cachedDispatched,
++                downloadsQueued = downloadsQueued,
++                skippedActive = skippedActive,
++                foregroundDenied = false,
++            )
+         }
+ 
+         fun cancel(packageName: String) {
+-            cancelTasks(packageName)
+-            cancelCurrentTask(packageName)
++            val shouldAdvance = synchronized(stateLock) {
++                cancelTasksLocked(packageName)
++                cancelCurrentTaskLocked(packageName) != null
++            }
++            if (shouldAdvance) {
++                lifecycleScope.launch(Dispatchers.Main.immediate) {
++                    handleDownload()
++                }
++            }
+         }
+ 
+         fun consumeSuccess(packageName: String) {
+@@ -209,7 +356,7 @@ class DownloadService : ConnectionService<DownloadService.Binder>() {
+ 
+         lifecycleScope.launch {
+             _downloadState
+-                .filter { currentTask != null }
++                .filter { synchronized(stateLock) { currentTask != null } }
+                 .sample(NOTIFICATION_UPDATE_SAMPLING.milliseconds)
+                 .collectLatest {
+                     publishForegroundState(false, it.currentItem)
+@@ -219,27 +366,50 @@ class DownloadService : ConnectionService<DownloadService.Binder>() {
+ 
+     override fun onTimeout(startId: Int) {
+         super.onTimeout(startId)
+-        cancelTasks(null)
+-        cancelCurrentTask(null)
+-        stopSelf()
++        handleTimeout()
++    }
++
++    override fun onTimeout(startId: Int, fgsType: Int) {
++        super.onTimeout(startId, fgsType)
++        handleTimeout()
++    }
++
++    private fun handleTimeout() {
++        synchronized(stateLock) {
++            cancelTasksLocked(null)
++            cancelCurrentTaskLocked(null)
++            started = false
++        }
++        stopForegroundCompat()
+     }
+ 
+     override fun onDestroy() {
+         super.onDestroy()
+-        cancelTasks(null)
+-        cancelCurrentTask(null)
++        synchronized(stateLock) {
++            cancelTasksLocked(null)
++            cancelCurrentTaskLocked(null)
++            started = false
++        }
+     }
+ 
+     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+         if (intent?.action == ACTION_CANCEL) {
+-            currentTask?.let { binder.cancel(it.task.packageName) }
+-            stopSelf()
++            val currentPackage = synchronized(stateLock) { currentTask?.task?.packageName }
++            currentPackage?.let { binder.cancel(it) }
++            val shouldStop = synchronized(stateLock) {
++                currentTask == null && tasks.isEmpty()
++            }
++            if (shouldStop) {
++                stopForegroundCompat()
++            }
+         } else {
++            val active = synchronized(stateLock) { currentTask }
++            val notification = active?.let {
++                stateNotificationBuilder.downloadingNotificationContent(it.task.name, it.lastState)
++            } ?: stateNotificationBuilder.setContentTitle(getString(stringRes.connecting))
+             val promoted = startForegroundSafe(
+                 id = Constants.NOTIFICATION_ID_DOWNLOADING,
+-                notification = stateNotificationBuilder
+-                    .setContentTitle(getString(stringRes.connecting))
+-                    .build(),
++                notification = notification.build(),
+             )
+             if (!promoted) {
+                 handleForegroundDenied()
+@@ -249,7 +419,60 @@ class DownloadService : ConnectionService<DownloadService.Binder>() {
+         return super.onStartCommand(intent, flags, startId)
+     }
+ 
+-    private fun cancelTasks(packageName: String?) {
++    private fun enqueueDownloadTask(task: Task, skipIfActive: Boolean = false) {
++        val shouldStart = synchronized(stateLock) {
++            if (skipIfActive && isPackageActiveLocked(task.packageName)) {
++                return
++            }
++            cancelTasksLocked(task.packageName)
++            cancelCurrentTaskLocked(task.packageName)
++            notificationManager?.cancel(
++                task.notificationTag,
++                Constants.NOTIFICATION_ID_DOWNLOADING,
++            )
++            tasks += task
++            if (currentTask == null) {
++                true
++            } else {
++                updateCurrentQueue { add(task.packageName) }
++                false
++            }
++        }
++        if (shouldStart) {
++            lifecycleScope.launch(Dispatchers.Main.immediate) {
++                handleDownload()
++            }
++        }
++    }
++
++    private suspend fun validateCachedRelease(task: Task): Boolean = withContext(Dispatchers.IO) {
++        val releaseFile = Cache.getReleaseFile(this@DownloadService, task.release.cacheFileName)
++        if (!releaseFile.isFile) return@withContext false
++        val validationResult = validatePackage(
++            file = releaseFile,
++            hash = task.release.hash,
++            signature = task.release.signature,
++            packageName = task.packageName,
++            versionCode = task.release.versionCode,
++            permissions = task.release.permissions,
++        )
++        if (validationResult is ValidationResult.Valid) {
++            true
++        } else {
++            log(
++                "Deleting invalid cached APK for ${task.packageName}: $validationResult",
++                "DownloadService",
++                Log.WARN,
++            )
++            releaseFile.delete()
++            false
++        }
++    }
++
++    private fun isPackageActiveLocked(packageName: String): Boolean =
++        currentTask?.task?.packageName == packageName || tasks.any { it.packageName == packageName }
++
++    private fun cancelTasksLocked(packageName: String?) {
+         tasks.removeAll {
+             (packageName == null || it.packageName == packageName) && run {
+                 updateCurrentState(State.Cancel(it.packageName))
+@@ -258,12 +481,15 @@ class DownloadService : ConnectionService<DownloadService.Binder>() {
+         }
+     }
+ 
+-    private fun cancelCurrentTask(packageName: String?) {
+-        currentTask?.let {
++    private fun cancelCurrentTaskLocked(packageName: String?): CurrentTask? {
++        return currentTask?.let {
+             if (packageName == null || it.task.packageName == packageName) {
+-                it.job?.cancel()
+                 currentTask = null
++                it.job?.cancel()
+                 updateCurrentState(State.Cancel(it.task.packageName))
++                it
++            } else {
++                null
+             }
+         }
+     }
+@@ -354,29 +580,45 @@ class DownloadService : ConnectionService<DownloadService.Binder>() {
+             )
+     }
+ 
+-    private fun publishForegroundState(force: Boolean, state: State) {
+-        if (foregroundFailed) return
+-        if (!force && currentTask == null) return
+-        currentTask = currentTask!!.copy(lastState = state)
+-        val notification = stateNotificationBuilder.downloadingNotificationContent(state)
++    private fun publishForegroundState(force: Boolean, state: State): Boolean {
++        val activeTask = synchronized(stateLock) {
++            if (foregroundFailed) return false
++            val current = currentTask ?: return true
++            if (!force && current.lastState == state) return true
++            currentTask = current.copy(lastState = state)
++            current.task
++        }
++        val notification = stateNotificationBuilder.downloadingNotificationContent(activeTask.name, state)
+         if (notification == null) {
+             log("Invalid Download State: $state", "DownloadService", Log.ERROR)
+-            return
++            return true
+         }
+ 
+         val promoted = startForegroundSafe(
+             id = Constants.NOTIFICATION_ID_DOWNLOADING,
+             notification = notification.build(),
+         )
+-        if (!promoted) handleForegroundDenied()
++        if (!promoted) {
++            handleForegroundDenied()
++            return false
++        }
++        return true
+     }
+ 
+     private fun handleForegroundDenied() {
+-        if (foregroundFailed) return
+-        foregroundFailed = true
++        val alreadyFailed = synchronized(stateLock) {
++            if (foregroundFailed) {
++                true
++            } else {
++                foregroundFailed = true
++                started = false
++                cancelTasksLocked(null)
++                cancelCurrentTaskLocked(null)
++                false
++            }
++        }
++        if (alreadyFailed) return
+         notifyUpdatesPending()
+-        cancelTasks(null)
+-        cancelCurrentTask(null)
+         stopForegroundCompat()
+     }
+ 
+@@ -400,17 +642,18 @@ class DownloadService : ConnectionService<DownloadService.Binder>() {
+     }
+ 
+     private fun NotificationCompat.Builder.downloadingNotificationContent(
++        appName: String,
+         state: State,
+     ): NotificationCompat.Builder? {
+         return when (state) {
+             is State.Connecting -> {
+-                setContentTitle(getString(stringRes.downloading_FORMAT, currentTask!!.task.name))
++                setContentTitle(getString(stringRes.downloading_FORMAT, appName))
+                 setContentText(getString(stringRes.connecting))
+                 setProgress(1, 0, true)
+             }
+ 
+             is State.Downloading -> {
+-                setContentTitle(getString(stringRes.downloading_FORMAT, currentTask!!.task.name))
++                setContentTitle(getString(stringRes.downloading_FORMAT, appName))
+                 if (state.total != null) {
+                     setContentText("${state.read} / ${state.total}")
+                     setProgress(100, state.read.value percentBy state.total.value, false)
+@@ -424,29 +667,62 @@ class DownloadService : ConnectionService<DownloadService.Binder>() {
+         }
+     }
+ 
+-    private fun handleDownload() {
+-        if (currentTask != null) return
+-        if (!started) {
+-            started = true
+-            startServiceCompat()
++    private fun handleDownload(): Boolean {
++        var taskToStart: Task? = null
++        var jobToStart: Job? = null
++        var connectionState: State.Connecting? = null
++        var shouldStopForeground = false
++        var startDenied = false
++
++        synchronized(stateLock) {
++            if (currentTask != null) return true
++            if (tasks.isEmpty()) {
++                if (started) {
++                    started = false
++                    shouldStopForeground = true
++                }
++                return@synchronized
++            }
++            if (!started) {
++                foregroundFailed = false
++                if (!startServiceCompatSafe()) {
++                    startDenied = true
++                    return@synchronized
++                }
++                started = true
++            }
++            val task = tasks.removeAt(0)
++            val state = State.Connecting(task.packageName)
++            val partialReleaseFile = Cache.getPartialReleaseFile(this, task.release.cacheFileName)
++            val job = lifecycleScope.downloadFile(task, partialReleaseFile, start = CoroutineStart.LAZY)
++            currentTask = CurrentTask(task, state, job)
++            taskToStart = task
++            jobToStart = job
++            connectionState = state
+         }
+-        if (tasks.isEmpty()) {
+-            if (started) started = false
++
++        if (shouldStopForeground) {
+             stopForegroundCompat()
+-            return
++            return true
+         }
+-        val task = tasks.removeAt(0)
+-        val connectionState = State.Connecting(task.packageName)
+-        currentTask = CurrentTask(task, connectionState)
++        if (startDenied) {
++            handleForegroundDenied()
++            return false
++        }
++
++        val task = taskToStart ?: return true
++        val state = connectionState ?: return true
++        val job = jobToStart ?: return true
++
+         with(stateNotificationBuilder) {
+             setWhen(System.currentTimeMillis())
+             setContentIntent(createNotificationIntent(task.packageName))
+         }
+-        publishForegroundState(true, connectionState)
+-        val partialReleaseFile = Cache.getPartialReleaseFile(this, task.release.cacheFileName)
+-        val job = lifecycleScope.downloadFile(task, partialReleaseFile)
+-        currentTask = currentTask?.copy(job = job)
+-        updateCurrentState(State.Connecting(task.packageName))
++        val promoted = publishForegroundState(true, state)
++        if (!promoted) return false
++        updateCurrentState(state)
++        job.start()
++        return true
+     }
+ 
+     private fun createNotificationIntent(packageName: String): PendingIntent? =
+@@ -459,7 +735,8 @@ class DownloadService : ConnectionService<DownloadService.Binder>() {
+     private fun CoroutineScope.downloadFile(
+         task: Task,
+         target: File,
+-    ) = launch {
++        start: CoroutineStart = CoroutineStart.DEFAULT,
++    ) = launch(start = start) {
+         try {
+             val response = downloader.downloadToFile(
+                 url = task.url,
+@@ -493,8 +770,18 @@ class DownloadService : ConnectionService<DownloadService.Binder>() {
+                             this@DownloadService,
+                             task.release.cacheFileName,
+                         )
+-                        target.renameTo(releaseFile)
+-                        publishSuccess(task)
++                        if (releaseFile.isFile) releaseFile.delete()
++                        if (target.renameTo(releaseFile)) {
++                            publishSuccess(task)
++                        } else {
++                            target.delete()
++                            updateCurrentState(State.Error(task.packageName))
++                            showErrorNotification(
++                                task = task,
++                                titleRes = could_not_download_FORMAT,
++                                description = getString(io_error_DESC),
++                            )
++                        }
+                     }
+                 }
+ 
+@@ -514,8 +801,19 @@ class DownloadService : ConnectionService<DownloadService.Binder>() {
+                 }
+             }
+         } finally {
+-            lock.withLock { currentTask = null }
+-            handleDownload()
++            withContext(NonCancellable) {
++                val clearedCurrent = synchronized(stateLock) {
++                    if (currentTask?.task === task) {
++                        currentTask = null
++                        true
++                    } else {
++                        false
++                    }
++                }
++                if (clearedCurrent) {
++                    handleDownload()
++                }
++            }
+         }
+     }
+ 
 diff --git a/app/src/main/kotlin/com/looker/droidify/service/SyncService.kt b/app/src/main/kotlin/com/looker/droidify/service/SyncService.kt
-index 95a2211..75aa3bc 100644
+index 8b3481ff7f6af94130914f97fd51c1d44ab5e713..01eeb3c7e3ea65ec4db6c0e6fd7f8b932763a49c 100644
 --- a/app/src/main/kotlin/com/looker/droidify/service/SyncService.kt
 +++ b/app/src/main/kotlin/com/looker/droidify/service/SyncService.kt
 @@ -18,6 +18,7 @@ import com.looker.droidify.database.Database
@@ -742,7 +1633,7 @@ index 95a2211..75aa3bc 100644
  import com.looker.droidify.index.RepositoryUpdater
  import com.looker.droidify.model.ProductItem
  import com.looker.droidify.model.Repository
-@@ -29,6 +30,7 @@ import com.looker.droidify.sync.toJobNetworkType
+@@ -29,24 +30,27 @@ import com.looker.droidify.sync.toJobNetworkType
  import com.looker.droidify.utility.common.Constants
  import com.looker.droidify.utility.common.SdkCheck
  import com.looker.droidify.utility.common.createNotificationChannel
@@ -750,88 +1641,422 @@ index 95a2211..75aa3bc 100644
  import com.looker.droidify.utility.common.extension.getColorFromAttr
  import com.looker.droidify.utility.common.extension.jobScheduler
  import com.looker.droidify.utility.common.extension.notificationManager
-@@ -44,13 +46,15 @@ import dagger.hilt.android.AndroidEntryPoint
+ import com.looker.droidify.utility.common.extension.startForegroundSafe
+-import com.looker.droidify.utility.common.extension.startServiceCompat
++import com.looker.droidify.utility.common.extension.startServiceCompatSafe
+ import com.looker.droidify.utility.common.extension.stopForegroundCompat
+ import com.looker.droidify.utility.common.result.Result
+-import com.looker.droidify.utility.extension.startUpdate
+ import com.looker.droidify.utility.notifications.updatesAvailableNotification
++import com.looker.droidify.work.AutoUpdateDispatcher
+ import com.looker.droidify.work.DownloadStatsWorker
+ import com.looker.droidify.work.RBLogWorker
+ import dagger.hilt.android.AndroidEntryPoint
  import java.lang.ref.WeakReference
++import java.util.concurrent.atomic.AtomicLong
  import javax.inject.Inject
  import kotlin.math.roundToInt
 -import kotlin.time.Duration.Companion.hours
 +import kotlin.time.Duration
  import kotlin.time.Duration.Companion.milliseconds
-+import kotlin.time.Duration.Companion.seconds
  import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.CoroutineStart
  import kotlinx.coroutines.Dispatchers
  import kotlinx.coroutines.FlowPreview
  import kotlinx.coroutines.NonCancellable
- import kotlinx.coroutines.cancel
-+import kotlinx.coroutines.delay
- import kotlinx.coroutines.flow.MutableSharedFlow
- import kotlinx.coroutines.flow.SharedFlow
- import kotlinx.coroutines.flow.asSharedFlow
-@@ -62,6 +66,7 @@ import kotlinx.coroutines.runBlocking
- import kotlinx.coroutines.sync.Mutex
- import kotlinx.coroutines.sync.withLock
- import kotlinx.coroutines.withContext
-+import kotlinx.coroutines.withTimeoutOrNull
- import android.R as AndroidR
- import com.looker.droidify.R.string as stringRes
- import com.looker.droidify.R.style as styleRes
-@@ -75,6 +80,9 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+@@ -76,7 +80,7 @@ class SyncService : ConnectionService<SyncService.Binder>() {
  
          private const val NOTIFICATION_UPDATE_SAMPLING = 400L
  
-+        private val DOWNLOAD_BIND_TIMEOUT = 10.seconds
-+        private val DOWNLOAD_BIND_POLL = 100.milliseconds
-+
-         private const val ACTION_CANCEL = "${BuildConfig.APPLICATION_ID}.intent.action.CANCEL"
+-        private const val ACTION_CANCEL = "${BuildConfig.APPLICATION_ID}.intent.action.CANCEL"
++        internal const val ACTION_CANCEL = "${BuildConfig.APPLICATION_ID}.intent.action.CANCEL"
  
          val syncState = MutableSharedFlow<State>()
-@@ -197,6 +205,27 @@ class SyncService : ConnectionService<SyncService.Binder>() {
-             updateAllAppsInternal(updates)
-         }
  
-+        /**
-+         * Starts the automatic installation of every available update (used by the
-+         * scheduled auto-update worker). Returns the number of updates found.
-+         */
-+        suspend fun autoUpdateAllApps(): Int = withContext(Dispatchers.IO) {
-+            val skipSignature = settingsRepository.getInitial().ignoreSignature
-+            val updates = Database.ProductAdapter.getUpdates(skipSignature)
-+            if (updates.isNotEmpty()) {
-+                // DownloadService is bound asynchronously in onCreate, wait for it
-+                withTimeoutOrNull(DOWNLOAD_BIND_TIMEOUT) {
-+                    while (downloadConnection.binder == null) delay(DOWNLOAD_BIND_POLL)
-+                } ?: error("DownloadService not bound")
-+                autoUpdating = true
-+                autoUpdateStartedFor = updates.map { it.packageName }
-+                updateAllAppsInternal(updates)
-+                // Give DownloadService time to promote to foreground / dispatch cached APKs before unbind
-+                delay(1.seconds)
+@@ -136,6 +140,13 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+ 
+     private var started = Started.NO
+     private var foregroundFailed = false
++    private val cancelGeneration = AtomicLong(0L)
++    @Volatile
++    private var activeCycleCancelGeneration = 0L
++    @Volatile
++    private var anyRepositorySucceeded = false
++    @Volatile
++    private var activeAutoUpdates = false
+     private val tasks = mutableListOf<Task>()
+     private var currentTask: CurrentTask? = null
+ 
+@@ -152,6 +163,11 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+             get() = syncState.asSharedFlow()
+ 
+         private fun sync(ids: List<Long>, request: SyncRequest, settings: Settings) {
++            if (ids.isNotEmpty() && started == Started.NO) {
++                activeCycleCancelGeneration = cancelGeneration.get()
++                anyRepositorySucceeded = false
++                foregroundFailed = false
 +            }
-+            updates.size
-+        }
+             val cancelledTask =
+                 cancelCurrentTask { request == SyncRequest.FORCE && it.task?.repositoryId in ids }
+             cancelTasks { !it.manual && it.repositoryId in ids }
+@@ -164,7 +180,10 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+             handleNextTask(cancelledTask?.hasUpdates == true, settings)
+             if (request != SyncRequest.AUTO && started == Started.AUTO) {
+                 started = Started.MANUAL
+-                startServiceCompat()
++                if (!startServiceCompatSafe()) {
++                    handleForegroundDenied()
++                    return
++                }
+                 handleSetStarted()
+                 currentTask?.lastState?.let { publishForegroundState(true, it) }
+             }
+@@ -236,9 +255,14 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+         fun cancelAuto(): Boolean {
+             val settings = runBlocking { settingsRepository.getInitial() }
+             val removed = cancelTasks { !it.manual }
+-            val currentTask = cancelCurrentTask { it.task?.manual == false }
+-            handleNextTask(currentTask?.hasUpdates == true, settings)
+-            return removed || currentTask != null
++            val cancelled = cancelCurrentTask { it.task?.manual == false }
++            if (removed || cancelled != null || started == Started.AUTO || activeAutoUpdates) {
++                cancelGeneration.incrementAndGet()
++            }
++            if (removed || cancelled != null) {
++                handleNextTask(cancelled?.hasUpdates == true, settings)
++            }
++            return removed || cancelled != null
+         }
+     }
+ 
+@@ -260,7 +284,7 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+ 
+         lifecycleScope.launch {
+             syncState
+-                .filter { currentTask != null }
++                .filter { currentTask?.task != null }
+                 .sample(NOTIFICATION_UPDATE_SAMPLING.milliseconds)
+                 .collectLatest {
+                     publishForegroundState(false, it)
+@@ -271,9 +295,19 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+ 
+     override fun onTimeout(startId: Int) {
+         super.onTimeout(startId)
++        handleTimeout()
++    }
 +
-         fun setUpdateNotificationBlocker(fragment: Fragment?) {
-             updateNotificationBlockerFragment = fragment?.let(::WeakReference)
-             if (fragment != null) {
-@@ -602,7 +631,7 @@ class SyncService : ConnectionService<SyncService.Binder>() {
++    override fun onTimeout(startId: Int, fgsType: Int) {
++        super.onTimeout(startId, fgsType)
++        handleTimeout()
++    }
++
++    private fun handleTimeout() {
++        cancelGeneration.incrementAndGet()
+         cancelTasks { true }
+         cancelCurrentTask { true }
+-        stopSelf()
++        stopForegroundCompat()
+     }
+ 
+     override fun onDestroy() {
+@@ -286,6 +320,7 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+         val settings = runBlocking { settingsRepository.getInitial() }
+         if (intent?.action == ACTION_CANCEL) {
++            cancelGeneration.incrementAndGet()
+             tasks.clear()
+             val cancelledTask = cancelCurrentTask { it.task != null }
+             handleNextTask(cancelledTask?.hasUpdates == true, settings)
+@@ -421,11 +456,11 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+             )
+     }
+ 
+-    private fun publishForegroundState(force: Boolean, state: State) {
+-        if (foregroundFailed) return
+-        if (!force && currentTask?.lastState == state) return
++    private fun publishForegroundState(force: Boolean, state: State): Boolean {
++        if (foregroundFailed) return false
++        if (!force && currentTask?.lastState == state) return true
+         currentTask = currentTask?.copy(lastState = state)
+-        if (started != Started.MANUAL) return
++        if (started != Started.MANUAL) return true
+         val promoted = startForegroundSafe(
+             id = Constants.NOTIFICATION_ID_SYNCING,
+             notification = stateNotificationBuilder.apply {
+@@ -486,12 +521,17 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+                 }
+             }.build(),
+         )
+-        if (!promoted) handleForegroundDenied()
++        if (!promoted) {
++            handleForegroundDenied()
++            return false
++        }
++        return true
+     }
+ 
+     private fun handleForegroundDenied() {
+         if (foregroundFailed) return
+         foregroundFailed = true
++        cancelGeneration.incrementAndGet()
+         cancelTasks { true }
+         cancelCurrentTask { true }
+         started = Started.NO
+@@ -506,9 +546,27 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+         if (currentTask != null) return
+         if (tasks.isEmpty()) {
+             if (started != Started.NO) {
+-                lifecycleScope.launch {
+-                    handleUpdates(settings)
++                val cycleGen = activeCycleCancelGeneration
++                val hadSuccessfulRepo = anyRepositorySucceeded
++                anyRepositorySucceeded = false
++                val updatesTaskRef = arrayOfNulls<CurrentTask>(1)
++                val updatesJob = lifecycleScope.launch(start = CoroutineStart.LAZY) {
++                    handleUpdatesInternal(
++                        settings = settings,
++                        cycleCancelGeneration = cycleGen,
++                        hadSuccessfulRepo = hadSuccessfulRepo,
++                        startedTaskProvider = { updatesTaskRef[0] },
++                    )
+                 }
++                val updatesTask = CurrentTask(
++                    task = null,
++                    job = updatesJob,
++                    hasUpdates = isIndexModified,
++                    lastState = State.Finish,
++                )
++                updatesTaskRef[0] = updatesTask
++                currentTask = updatesTask
++                updatesJob.start()
+             }
+             return
+         }
+@@ -519,6 +577,11 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+             return
+         }
+         val lastStarted = started
++        if (lastStarted == Started.NO) {
++            activeCycleCancelGeneration = cancelGeneration.get()
++            anyRepositorySucceeded = false
++            foregroundFailed = false
++        }
+         val newStarted = if (task.manual || lastStarted == Started.MANUAL) {
+             Started.MANUAL
+         } else {
+@@ -526,20 +589,28 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+         }
+         started = newStarted
+         if (newStarted == Started.MANUAL && lastStarted != Started.MANUAL) {
+-            startServiceCompat()
++            if (!startServiceCompatSafe()) {
++                handleForegroundDenied()
++                return
++            }
+             handleSetStarted()
+         }
+         val initialState = State.Connecting(repository.name)
+-        publishForegroundState(true, initialState)
+-        lifecycleScope.launch {
+-            val downloadJob = downloadFile(
+-                task = task,
+-                repository = repository,
+-                isIndexModified = isIndexModified,
+-                settings = settings,
+-            )
+-            currentTask = CurrentTask(task, downloadJob, isIndexModified, initialState)
++        if (!publishForegroundState(true, initialState) || foregroundFailed) {
++            return
+         }
++        val startedTaskRef = arrayOfNulls<CurrentTask>(1)
++        val downloadJob = lifecycleScope.downloadFile(
++            task = task,
++            repository = repository,
++            isIndexModified = isIndexModified,
++            settings = settings,
++            startedTaskProvider = { startedTaskRef[0] },
++        )
++        val startedTask = CurrentTask(task, downloadJob, isIndexModified, initialState)
++        startedTaskRef[0] = startedTask
++        currentTask = startedTask
++        downloadJob.start()
+     }
+ 
+     private fun CoroutineScope.downloadFile(
+@@ -547,7 +618,8 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+         repository: Repository,
+         isIndexModified: Boolean,
+         settings: Settings,
+-    ) = launch(Dispatchers.IO) {
++        startedTaskProvider: () -> CurrentTask?,
++    ) = launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+         var isNewlyModified = isIndexModified
+         try {
+             val response = RepositoryUpdater.update(
+@@ -575,65 +647,125 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+                     response.data == true || isIndexModified
+                 }
+ 
+-                is Result.Success -> response.data || isIndexModified
++                is Result.Success -> {
++                    anyRepositorySucceeded = true
++                    response.data || isIndexModified
++                }
+             }
+         } finally {
+             withContext(NonCancellable) {
+-                lock.withLock { currentTask = null }
+-                handleNextTask(isNewlyModified, settings)
++                val startedTask = startedTaskProvider()
++                val cleared = lock.withLock {
++                    if (startedTask != null && currentTask?.job === startedTask.job) {
++                        currentTask = null
++                        true
++                    } else {
++                        false
++                    }
++                }
++                if (cleared) {
++                    handleNextTask(isNewlyModified, settings)
++                }
+             }
+         }
+     }
+ 
+     suspend fun handleUpdates(settings: Settings) {
++        handleUpdatesInternal(
++            settings = settings,
++            cycleCancelGeneration = activeCycleCancelGeneration,
++            hadSuccessfulRepo = anyRepositorySucceeded,
++            startedTaskProvider = { null },
++        )
++    }
++
++    internal suspend fun handleUpdatesForCycle(
++        settings: Settings,
++        hadSuccessfulRepo: Boolean,
++        autoCycle: Boolean = false,
++    ) {
++        val cycleGen = cancelGeneration.get()
++        activeCycleCancelGeneration = cycleGen
++        if (autoCycle) started = Started.AUTO
++        handleUpdatesInternal(
++            settings = settings,
++            cycleCancelGeneration = cycleGen,
++            hadSuccessfulRepo = hadSuccessfulRepo,
++            startedTaskProvider = { null },
++        )
++    }
++
++    private suspend fun handleUpdatesInternal(
++        settings: Settings,
++        cycleCancelGeneration: Long,
++        hadSuccessfulRepo: Boolean,
++        startedTaskProvider: () -> CurrentTask?,
++    ) {
++        val isAutoCycle = started == Started.AUTO
++        if (isAutoCycle) activeAutoUpdates = true
+         try {
++            val currentSettings = settingsRepository.getInitial()
+             val blocked = updateNotificationBlockerFragment?.get()?.isAdded == true
+-            val updates = Database.ProductAdapter.getUpdates(settings.ignoreSignature)
++            val updates = withContext(Dispatchers.IO) {
++                Database.ProductAdapter.getUpdates(currentSettings.ignoreSignature)
++            }
+ 
+             val needStop = started == Started.MANUAL
+             started = Started.NO
+             if (needStop) stopForegroundCompat()
+ 
+-            if (!blocked && updates.isNotEmpty()) {
+-                if (settings.notifyUpdate) {
++            val wasCancelled = cancelGeneration.get() != cycleCancelGeneration
++            if (!blocked && !wasCancelled && updates.isNotEmpty()) {
++                if (currentSettings.notifyUpdate) {
+                     notificationManager?.notify(
+                         Constants.NOTIFICATION_ID_UPDATES,
                          updatesAvailableNotification(this, updates),
                      )
                  }
--                if (settings.autoUpdate) {
-+                if (settings.autoUpdateMode == AutoUpdateMode.AFTER_SYNC) {
-                     autoUpdating = true
-                     autoUpdateStartedFor = updates.map { it.packageName }
-                     updateAllAppsInternal(updates)
-@@ -687,7 +716,7 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+-                if (settings.autoUpdate) updateAllAppsInternal(updates)
++                if (hadSuccessfulRepo && currentSettings.autoUpdateMode == AutoUpdateMode.AFTER_SYNC) {
++                    updateAllAppsInternal(
++                        updates = updates,
++                        canProceed = {
++                            settingsRepository.getInitial().autoUpdateMode == AutoUpdateMode.AFTER_SYNC &&
++                                cancelGeneration.get() == cycleCancelGeneration
++                        },
++                    )
++                }
+             }
+ 
+             syncState.emit(State.Finish)
+         } finally {
++            if (isAutoCycle) activeAutoUpdates = false
+             withContext(NonCancellable) {
+-                lock.withLock { currentTask = null }
+-                handleNextTask(false, settings)
++                val startedTask = startedTaskProvider()
++                val cleared = lock.withLock {
++                    if (startedTask != null && currentTask?.job === startedTask.job) {
++                        currentTask = null
++                        true
++                    } else {
++                        false
++                    }
++                }
++                if (cleared) {
++                    handleNextTask(false, settings)
++                }
+             }
+         }
+     }
+ 
+     private suspend fun updateAllAppsInternal(
+         updates: List<ProductItem>,
++        canProceed: suspend () -> Boolean = { true },
+     ) = withContext(Dispatchers.IO) {
+-        updates
+-            // Update Droid-ify the last
+-            .sortedBy { if (it.packageName == packageName) 1 else -1 }
+-            .map {
+-                Database.InstalledAdapter.get(it.packageName, null) to
+-                    Database.RepositoryAdapter.get(it.repositoryId)
+-            }
+-            .filter { it.first != null && it.second != null }
+-            .forEach { (installItem, repo) ->
+-                val productRepo = Database.ProductAdapter.get(installItem!!.packageName, null)
+-                    .filter { it.repositoryId == repo!!.id }
+-                    .map { it to repo!! }
+-                downloadConnection.startUpdate(
+-                    installItem.packageName,
+-                    installItem,
+-                    productRepo,
+-                )
+-            }
++        val activeBinder = downloadConnection.binder ?: return@withContext
++        val requests = AutoUpdateDispatcher.resolveUpdates(updates, packageName)
++        if (requests.isNotEmpty()) {
++            activeBinder.enqueueBatch(
++                requests = requests,
++                skipIfActive = true,
++                canProceed = canProceed,
++            )
++        }
+     }
+ 
+     @SuppressLint("SpecifyJobSchedulerIdRange")
+@@ -682,7 +814,8 @@ class SyncService : ConnectionService<SyncService.Binder>() {
          }
  
          companion object {
 -            fun schedule(context: Context, force: Boolean, autoSync: AutoSync) {
++            @Suppress("DEPRECATION")
 +            fun schedule(context: Context, force: Boolean, autoSync: AutoSync, interval: Duration) {
                  val jobScheduler = context.jobScheduler
                  if (autoSync == AutoSync.NEVER) {
                      jobScheduler?.cancel(Constants.JOB_ID_SYNC)
-@@ -701,10 +730,12 @@ class SyncService : ConnectionService<SyncService.Binder>() {
+@@ -696,18 +829,25 @@ class SyncService : ConnectionService<SyncService.Binder>() {
                          pluggedIn = true,
                      )
                  }
@@ -840,20 +2065,60 @@ index 95a2211..75aa3bc 100644
 -                if (force || isCompleted) {
 -                    val period = 12.hours.inWholeMilliseconds
 +                val period = interval.coerceToWorkInterval().inWholeMilliseconds
++                val componentName = ComponentName(context, Job::class.java)
++                val expectedNetType = syncConditions.toJobNetworkType()
 +                val pendingJob = jobScheduler?.allPendingJobs
 +                    ?.find { it.id == Constants.JOB_ID_SYNC }
-+                // Also reschedule when the pending job still uses another period
-+                val isOutdated = pendingJob == null || pendingJob.intervalMillis != period
++                val isOutdated = pendingJob == null ||
++                    pendingJob.intervalMillis != period ||
++                    pendingJob.networkType != expectedNetType ||
++                    pendingJob.isRequireCharging != syncConditions.pluggedIn ||
++                    pendingJob.service != componentName
 +                if (force || isOutdated) {
                      val builder = JobInfo.Builder(
                          Constants.JOB_ID_SYNC,
-                         ComponentName(context, Job::class.java),
+-                        ComponentName(context, Job::class.java),
++                        componentName,
+                     )
+ 
+-                    builder.setRequiredNetworkType(syncConditions.toJobNetworkType())
++                    builder.setRequiredNetworkType(expectedNetType)
++                    builder.setRequiresCharging(syncConditions.pluggedIn)
+                     if (SdkCheck.isOreo) {
+-                        builder.setRequiresCharging(syncConditions.pluggedIn)
+                         builder.setRequiresBatteryNotLow(syncConditions.batteryNotLow)
+                         builder.setRequiresStorageNotLow(true)
+                     }
+diff --git a/app/src/main/kotlin/com/looker/droidify/utility/common/extension/Service.kt b/app/src/main/kotlin/com/looker/droidify/utility/common/extension/Service.kt
+index 11b0465c0fc00f49d464c8ee64728a5681308267..3edf404eedc091c4c2e7a096067219fa4f2239aa 100644
+--- a/app/src/main/kotlin/com/looker/droidify/utility/common/extension/Service.kt
++++ b/app/src/main/kotlin/com/looker/droidify/utility/common/extension/Service.kt
+@@ -15,6 +15,19 @@ fun Service.startServiceCompat() {
+     }
+ }
+ 
++/**
++ * Starts the service in foreground (API 26+) or background without crashing on
++ * `ForegroundServiceStartNotAllowedException` / `BackgroundServiceStartNotAllowedException`.
++ * Returns `true` if started, `false` if denied by the system.
++ */
++fun Service.startServiceCompatSafe(): Boolean = runCatching {
++    startServiceCompat()
++    true
++}.getOrElse { e ->
++    Log.w("Service", "startServiceCompat denied: ${e::class.java.simpleName}: ${e.message}")
++    false
++}
++
+ fun Service.stopForegroundCompat(removeNotification: Boolean = true) {
+     if (SdkCheck.isNougat) {
+         stopForeground(
 diff --git a/app/src/main/kotlin/com/looker/droidify/utility/common/extension/WorkInterval.kt b/app/src/main/kotlin/com/looker/droidify/utility/common/extension/WorkInterval.kt
 new file mode 100644
-index 0000000..a54285f
+index 0000000000000000000000000000000000000000..3fdfd80550fa4fb3160b888055909ca058a0f3d9
 --- /dev/null
 +++ b/app/src/main/kotlin/com/looker/droidify/utility/common/extension/WorkInterval.kt
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,54 @@
 +package com.looker.droidify.utility.common.extension
 +
 +import kotlin.time.Duration
@@ -866,11 +2131,21 @@ index 0000000..a54285f
 +const val MAX_INTERVAL_HOURS = 999
 +const val MAX_INTERVAL_MINUTES = 59
 +
-+fun Duration.coerceToWorkInterval(): Duration = coerceAtLeast(MIN_WORK_INTERVAL)
++/** Maximum interval accepted by the interval picker and persisted settings (999 h 59). */
++val MAX_WORK_INTERVAL: Duration = MAX_INTERVAL_HOURS.hours + MAX_INTERVAL_MINUTES.minutes
++
++fun Duration.coerceToWorkInterval(): Duration = when {
++    !isFinite() || isNegative() -> MIN_WORK_INTERVAL
++    else -> coerceIn(MIN_WORK_INTERVAL, MAX_WORK_INTERVAL)
++}
 +
 +/** Formats a duration as `2 h 30`, `12 h` or `45 min`. */
 +fun Duration.formatHoursMinutes(): String {
-+    val totalMinutes = inWholeMinutes.coerceAtLeast(0)
++    val totalMinutes = if (!isFinite()) {
++        MIN_WORK_INTERVAL.inWholeMinutes
++    } else {
++        inWholeMinutes.coerceAtLeast(0)
++    }
 +    val hours = totalMinutes / 60
 +    val minutes = totalMinutes % 60
 +    return when {
@@ -880,32 +2155,285 @@ index 0000000..a54285f
 +    }
 +}
 +
++private fun parseUnsignedIntField(raw: String): Int? {
++    val trimmed = raw.trim()
++    if (trimmed.isEmpty()) return 0
++    if (trimmed.any { it !in '0'..'9' }) return null
++    return trimmed.toIntOrNull()
++}
++
 +/**
 + * Parses the hours/minutes text fields of the interval dialog. Blank fields count as 0.
-+ * Returns `null` if a field is not a number or out of range (hours 0-999, minutes 0-59).
++ * Returns `null` if a field contains signs/non-digits or is out of range (hours 0-999, minutes 0-59).
 + * The result is NOT checked against [MIN_WORK_INTERVAL].
 + */
 +fun parseHoursMinutes(hours: String, minutes: String): Duration? {
-+    val h = if (hours.isBlank()) 0 else hours.trim().toIntOrNull() ?: return null
-+    val m = if (minutes.isBlank()) 0 else minutes.trim().toIntOrNull() ?: return null
++    val h = parseUnsignedIntField(hours) ?: return null
++    val m = parseUnsignedIntField(minutes) ?: return null
 +    if (h !in 0..MAX_INTERVAL_HOURS || m !in 0..MAX_INTERVAL_MINUTES) return null
 +    return h.hours + m.minutes
 +}
+diff --git a/app/src/main/kotlin/com/looker/droidify/utility/extension/Connection.kt b/app/src/main/kotlin/com/looker/droidify/utility/extension/Connection.kt
+index 5f7e62924ee2ad72b2f9b4bf60a6f7b1b0b6466d..20ad39e4aef2308fd15a6ad529f0ba5d26311559 100644
+--- a/app/src/main/kotlin/com/looker/droidify/utility/extension/Connection.kt
++++ b/app/src/main/kotlin/com/looker/droidify/utility/extension/Connection.kt
+@@ -8,26 +8,26 @@ import com.looker.droidify.service.Connection
+ import com.looker.droidify.service.DownloadService
+ import com.looker.droidify.utility.extension.android.Android
+ 
+-fun Connection<DownloadService.Binder, DownloadService>.startUpdate(
++fun selectUpdateRelease(
+     packageName: String,
+     installedItem: InstalledItem?,
+     products: List<Pair<Product, Repository>>,
+-) {
+-    if (binder == null || products.isEmpty()) return
++): DownloadService.EnqueueRequest? {
++    if (products.isEmpty()) return null
+ 
+-    val (product, repository) = products.findSuggested(installedItem) ?: return
++    val (product, repository) = products.findSuggested(installedItem) ?: return null
+ 
+     val compatibleReleases = product.selectedReleases
+         .filter { installedItem == null || installedItem.signature == it.signature }
+-        .ifEmpty { return }
++        .ifEmpty { return null }
+ 
+     val selectedRelease = compatibleReleases.singleOrNull() ?: compatibleReleases.run {
+         filter { Android.primaryPlatform in it.platforms }.minByOrNull { it.platforms.size }
+             ?: minByOrNull { it.platforms.size }
+             ?: firstOrNull()
+-    } ?: return
++    } ?: return null
+ 
+-    requireNotNull(binder).enqueue(
++    return DownloadService.EnqueueRequest(
+         packageName = packageName,
+         name = product.name,
+         repository = repository,
+@@ -35,3 +35,20 @@ fun Connection<DownloadService.Binder, DownloadService>.startUpdate(
+         isUpdate = installedItem != null,
+     )
+ }
++
++fun Connection<DownloadService.Binder, DownloadService>.startUpdate(
++    packageName: String,
++    installedItem: InstalledItem?,
++    products: List<Pair<Product, Repository>>,
++) {
++    val activeBinder = binder ?: return
++    val request = selectUpdateRelease(packageName, installedItem, products) ?: return
++
++    activeBinder.enqueue(
++        packageName = request.packageName,
++        name = request.name,
++        repository = request.repository,
++        release = request.release,
++        isUpdate = request.isUpdate,
++    )
++}
+diff --git a/app/src/main/kotlin/com/looker/droidify/work/AutoUpdateDispatcher.kt b/app/src/main/kotlin/com/looker/droidify/work/AutoUpdateDispatcher.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..95472c5950b215a209ee9caec2df3fab88590ebb
+--- /dev/null
++++ b/app/src/main/kotlin/com/looker/droidify/work/AutoUpdateDispatcher.kt
+@@ -0,0 +1,173 @@
++package com.looker.droidify.work
++
++import android.content.ComponentName
++import android.content.Context
++import android.content.Intent
++import android.content.ServiceConnection
++import android.os.IBinder
++import android.util.Log
++import com.looker.droidify.database.Database
++import com.looker.droidify.datastore.Settings
++import com.looker.droidify.model.ProductItem
++import com.looker.droidify.service.DownloadService
++import com.looker.droidify.utility.extension.selectUpdateRelease
++import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeoutOrNull
++import javax.inject.Inject
++import javax.inject.Singleton
++import kotlin.time.Duration
++import kotlin.time.Duration.Companion.seconds
++
++sealed interface AutoUpdateDispatchResult {
++    data object NoUpdates : AutoUpdateDispatchResult
++
++    data class Dispatched(
++        val cachedDispatched: Int,
++        val downloadsQueued: Int,
++        val skippedActive: Int,
++        val stoppedEarly: Boolean = false,
++    ) : AutoUpdateDispatchResult {
++        val totalHandled: Int get() = cachedDispatched + downloadsQueued + skippedActive
++    }
++
++    data object ForegroundDenied : AutoUpdateDispatchResult
++}
++
++/**
++ * Selects pending app updates from the local database and dispatches them directly to
++ * [DownloadService] over a properly managed binding.
++ */
++@Singleton
++open class AutoUpdateDispatcher @Inject constructor() {
++
++    companion object {
++        private const val TAG = "AutoUpdateDispatcher"
++        private val BIND_TIMEOUT: Duration = 30.seconds
++
++        /**
++         * Resolves a list of updateable [ProductItem]s into [DownloadService.EnqueueRequest]s,
++         * ordering Droid-ify itself last so self-update does not abort the rest of the batch.
++         */
++        suspend fun resolveUpdates(
++            updates: List<ProductItem>,
++            selfPackageName: String,
++        ): List<DownloadService.EnqueueRequest> = updates
++            .sortedBy { if (it.packageName == selfPackageName) 1 else -1 }
++            .mapNotNull { item ->
++                val installedItem = Database.InstalledAdapter.get(item.packageName, null)
++                    ?: return@mapNotNull null
++                val repo = Database.RepositoryAdapter.get(item.repositoryId)
++                    ?: return@mapNotNull null
++                val productRepo = Database.ProductAdapter.get(installedItem.packageName, null)
++                    .filter { it.repositoryId == repo.id }
++                    .map { it to repo }
++                selectUpdateRelease(
++                    packageName = installedItem.packageName,
++                    installedItem = installedItem,
++                    products = productRepo,
++                )
++            }
++    }
++
++    open suspend fun dispatch(
++        context: Context,
++        settings: Settings,
++        canProceed: suspend () -> Boolean = { true },
++    ): AutoUpdateDispatchResult {
++        val requests = withContext(Dispatchers.IO) {
++            val updates = Database.ProductAdapter.getUpdates(settings.ignoreSignature)
++            resolveUpdates(updates, context.packageName)
++        }
++        if (requests.isEmpty()) {
++            return AutoUpdateDispatchResult.NoUpdates
++        }
++        if (!canProceed()) {
++            return AutoUpdateDispatchResult.Dispatched(
++                cachedDispatched = 0,
++                downloadsQueued = 0,
++                skippedActive = 0,
++                stoppedEarly = true,
++            )
++        }
++
++        val batchResult = bindDownloadService(context) { binder ->
++            binder.enqueueBatch(
++                requests = requests,
++                skipIfActive = true,
++                canProceed = canProceed,
++            )
++        }
++
++        return if (batchResult.foregroundDenied) {
++            AutoUpdateDispatchResult.ForegroundDenied
++        } else {
++            AutoUpdateDispatchResult.Dispatched(
++                cachedDispatched = batchResult.cachedDispatched,
++                downloadsQueued = batchResult.downloadsQueued,
++                skippedActive = batchResult.skippedActive,
++                stoppedEarly = batchResult.stoppedEarly,
++            )
++        }
++    }
++
++    private suspend fun <T> bindDownloadService(
++        context: Context,
++        timeout: Duration = BIND_TIMEOUT,
++        block: suspend (DownloadService.Binder) -> T,
++    ): T {
++        val binderDeferred = CompletableDeferred<DownloadService.Binder>()
++        val connection = object : ServiceConnection {
++            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
++                val typed = service as? DownloadService.Binder
++                if (typed != null) {
++                    binderDeferred.complete(typed)
++                } else {
++                    binderDeferred.completeExceptionally(
++                        IllegalStateException("Unexpected binder from DownloadService"),
++                    )
++                }
++            }
++
++            override fun onServiceDisconnected(name: ComponentName?) {
++                binderDeferred.completeExceptionally(
++                    IllegalStateException("DownloadService disconnected before binding"),
++                )
++            }
++
++            override fun onBindingDied(name: ComponentName?) {
++                binderDeferred.completeExceptionally(
++                    IllegalStateException("DownloadService binding died"),
++                )
++            }
++
++            override fun onNullBinding(name: ComponentName?) {
++                binderDeferred.completeExceptionally(
++                    IllegalStateException("DownloadService returned null binding"),
++                )
++            }
++        }
++
++        val intent = Intent(context, DownloadService::class.java)
++        val bound = try {
++            context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
++        } catch (e: SecurityException) {
++            throw IllegalStateException("Unable to bind DownloadService", e)
++        }
++        if (!bound) {
++            runCatching { context.unbindService(connection) }
++            throw IllegalStateException("bindService returned false for DownloadService")
++        }
++
++        return try {
++            val binder = withTimeoutOrNull(timeout) {
++                binderDeferred.await()
++            } ?: throw IllegalStateException("Timed out waiting for DownloadService binding")
++            block(binder)
++        } finally {
++            runCatching { context.unbindService(connection) }
++                .onFailure { Log.w(TAG, "Failed to unbind DownloadService", it) }
++        }
++    }
++}
 diff --git a/app/src/main/kotlin/com/looker/droidify/work/AutoUpdateWorker.kt b/app/src/main/kotlin/com/looker/droidify/work/AutoUpdateWorker.kt
 new file mode 100644
-index 0000000..64d9d8b
+index 0000000000000000000000000000000000000000..3e76f43bb5c49bedc99cbd17300e3db2ed915bc3
 --- /dev/null
 +++ b/app/src/main/kotlin/com/looker/droidify/work/AutoUpdateWorker.kt
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,243 @@
 +package com.looker.droidify.work
 +
 +import android.content.Context
++import android.content.Intent
++import android.content.IntentFilter
++import android.net.ConnectivityManager
++import android.net.NetworkCapabilities
++import android.os.BatteryManager
++import android.os.Looper
++import android.os.PowerManager
 +import android.util.Log
 +import androidx.hilt.work.HiltWorker
 +import androidx.work.Constraints
 +import androidx.work.CoroutineWorker
 +import androidx.work.ExistingPeriodicWorkPolicy
 +import androidx.work.NetworkType
++import androidx.work.PeriodicWorkRequest
 +import androidx.work.PeriodicWorkRequestBuilder
 +import androidx.work.WorkManager
 +import androidx.work.WorkerParameters
@@ -913,16 +2441,36 @@ index 0000000..64d9d8b
 +import com.looker.droidify.datastore.SettingsRepository
 +import com.looker.droidify.datastore.model.AutoUpdateMode
 +import com.looker.droidify.datastore.model.UpdateNetwork
-+import com.looker.droidify.service.Connection
-+import com.looker.droidify.service.SyncService
 +import com.looker.droidify.utility.common.extension.coerceToWorkInterval
 +import dagger.assisted.Assisted
 +import dagger.assisted.AssistedInject
 +import kotlinx.coroutines.CancellationException
-+import kotlinx.coroutines.CompletableDeferred
-+import kotlinx.coroutines.withTimeout
-+import kotlin.time.Duration.Companion.seconds
-+import kotlin.time.toJavaDuration
++import kotlinx.coroutines.TimeoutCancellationException
++import java.util.concurrent.TimeUnit
++import kotlin.time.Duration
++
++/**
++ * Typed snapshot of the settings that affect [AutoUpdateWorker] scheduling.
++ */
++data class AutoUpdateSchedule(
++    val mode: AutoUpdateMode,
++    val interval: Duration,
++    val network: UpdateNetwork,
++    val charging: Boolean,
++    val idle: Boolean,
++) {
++    fun toAutoUpdateConstraints(): Constraints = Constraints.Builder()
++        .setRequiredNetworkType(
++            when (network) {
++                UpdateNetwork.WIFI_ONLY -> NetworkType.UNMETERED
++                UpdateNetwork.ANY -> NetworkType.CONNECTED
++            },
++        )
++        .setRequiresCharging(charging)
++        .setRequiresDeviceIdle(idle)
++        .setRequiresBatteryNotLow(true)
++        .build()
++}
 +
 +/**
 + * Installs all available updates on its own schedule, independently of the repository sync.
@@ -933,105 +2481,193 @@ index 0000000..64d9d8b
 +    @Assisted context: Context,
 +    @Assisted workerParams: WorkerParameters,
 +    private val settingsRepository: SettingsRepository,
++    private val autoUpdateDispatcher: AutoUpdateDispatcher,
 +) : CoroutineWorker(context, workerParams) {
 +
 +    companion object {
 +        private const val TAG = "AutoUpdateWorker"
 +        const val UNIQUE_WORK_NAME = "autoAppUpdate"
++        const val MAX_RETRIES = 3
 +
-+        private const val MAX_RETRIES = 3
-+        private val BIND_TIMEOUT = 30.seconds
++        fun buildWorkRequest(schedule: AutoUpdateSchedule): PeriodicWorkRequest {
++            val intervalMinutes = schedule.interval.coerceToWorkInterval().inWholeMinutes
++            return PeriodicWorkRequestBuilder<AutoUpdateWorker>(intervalMinutes, TimeUnit.MINUTES)
++                .setInitialDelay(intervalMinutes, TimeUnit.MINUTES)
++                .setConstraints(schedule.toAutoUpdateConstraints())
++                .build()
++        }
 +
-+        fun scheduleOrCancel(context: Context, settings: Settings) {
++        fun buildWorkRequest(settings: Settings): PeriodicWorkRequest =
++            buildWorkRequest(scheduleKey(settings))
++
++        fun scheduleOrCancel(
++            context: Context,
++            settings: Settings,
++            force: Boolean = true,
++        ) = scheduleOrCancel(context, scheduleKey(settings), force)
++
++        fun scheduleOrCancel(
++            context: Context,
++            schedule: AutoUpdateSchedule,
++            force: Boolean = true,
++        ) {
 +            val workManager = WorkManager.getInstance(context)
-+            if (settings.autoUpdateMode != AutoUpdateMode.SCHEDULED) {
++            if (schedule.mode != AutoUpdateMode.SCHEDULED) {
 +                workManager.cancelUniqueWork(UNIQUE_WORK_NAME)
-+                Log.i(TAG, "Scheduled auto-update cancelled (mode=${settings.autoUpdateMode})")
++                Log.i(TAG, "Scheduled auto-update cancelled (mode=${schedule.mode})")
 +                return
 +            }
-+            val interval = settings.autoUpdateInterval.coerceToWorkInterval()
-+            val request = PeriodicWorkRequestBuilder<AutoUpdateWorker>(interval.toJavaDuration())
-+                .setConstraints(settings.toAutoUpdateConstraints())
-+                .build()
++            val interval = schedule.interval.coerceToWorkInterval()
++            val expectedConstraints = schedule.toAutoUpdateConstraints()
++            if (!force && Looper.myLooper() != Looper.getMainLooper()) {
++                val activeInfo = runCatching {
++                    workManager.getWorkInfosForUniqueWork(UNIQUE_WORK_NAME).get()
++                }.getOrNull()?.firstOrNull { !it.state.isFinished }
++                val alreadyMatching = activeInfo != null &&
++                    activeInfo.periodicityInfo?.repeatIntervalMillis == interval.inWholeMilliseconds &&
++                    activeInfo.constraints == expectedConstraints
++                if (alreadyMatching) {
++                    Log.d(TAG, "Scheduled auto-update already up to date ($interval)")
++                    return
++                }
++            }
++            val request = buildWorkRequest(schedule)
++            val policy = if (force || Looper.myLooper() != Looper.getMainLooper()) {
++                ExistingPeriodicWorkPolicy.UPDATE
++            } else {
++                ExistingPeriodicWorkPolicy.KEEP
++            }
 +            workManager.enqueueUniquePeriodicWork(
 +                UNIQUE_WORK_NAME,
-+                ExistingPeriodicWorkPolicy.UPDATE,
++                policy,
 +                request,
 +            )
-+            Log.i(TAG, "Scheduled auto-update every $interval")
++            Log.i(TAG, "Scheduled auto-update every $interval (policy=$policy)")
 +        }
 +
-+        /** Settings that require rescheduling the worker when they change. */
-+        fun scheduleKey(settings: Settings): List<Any> = with(settings) {
-+            listOf(
-+                autoUpdateMode,
-+                autoUpdateInterval,
-+                autoUpdateNetwork,
-+                autoUpdateCharging,
-+                autoUpdateIdle,
-+            )
-+        }
++        /** Settings snapshot that requires rescheduling the worker when it changes. */
++        fun scheduleKey(settings: Settings): AutoUpdateSchedule = AutoUpdateSchedule(
++            mode = settings.autoUpdateMode,
++            interval = settings.autoUpdateInterval.coerceToWorkInterval(),
++            network = settings.autoUpdateNetwork,
++            charging = settings.autoUpdateCharging,
++            idle = settings.autoUpdateIdle,
++        )
 +
-+        fun Settings.toAutoUpdateConstraints(): Constraints = Constraints.Builder()
-+            .setRequiredNetworkType(
-+                when (autoUpdateNetwork) {
-+                    UpdateNetwork.WIFI_ONLY -> NetworkType.UNMETERED
-+                    UpdateNetwork.ANY -> NetworkType.CONNECTED
-+                },
-+            )
-+            .setRequiresCharging(autoUpdateCharging)
-+            .setRequiresDeviceIdle(autoUpdateIdle)
-+            .setRequiresBatteryNotLow(true)
-+            .build()
++        fun Settings.toAutoUpdateConstraints(): Constraints =
++            scheduleKey(this).toAutoUpdateConstraints()
++
++        /**
++         * Verifies at runtime that the user's configured network, charging, and idle
++         * constraints are still satisfied before dispatching each update.
++         */
++        @Suppress("DEPRECATION")
++        fun areConstraintsSatisfied(context: Context, settings: Settings): Boolean {
++            val connectivityManager =
++                context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
++                    ?: return false
++            val activeNetwork = connectivityManager.activeNetwork ?: return false
++            val capabilities = connectivityManager.getNetworkCapabilities(activeNetwork)
++            val isConnected = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
++                ?: (connectivityManager.activeNetworkInfo?.isConnected == true)
++            if (!isConnected) return false
++            if (settings.autoUpdateNetwork == UpdateNetwork.WIFI_ONLY &&
++                connectivityManager.isActiveNetworkMetered
++            ) {
++                return false
++            }
++
++            if (settings.autoUpdateCharging) {
++                val batteryManager =
++                    context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
++                val isCharging = batteryManager?.isCharging ?: run {
++                    val batteryIntent = context.registerReceiver(
++                        null,
++                        IntentFilter(Intent.ACTION_BATTERY_CHANGED),
++                    )
++                    val plugged = batteryIntent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
++                    plugged != 0
++                }
++                if (!isCharging) return false
++            }
++
++            if (settings.autoUpdateIdle) {
++                val powerManager =
++                    context.getSystemService(Context.POWER_SERVICE) as? PowerManager
++                        ?: return false
++                val isIdle = powerManager.isDeviceIdleMode || !powerManager.isInteractive
++                if (!isIdle) return false
++            }
++
++            return true
++        }
 +    }
 +
 +    override suspend fun doWork(): Result {
-+        val mode = settingsRepository.getInitial().autoUpdateMode
-+        if (mode != AutoUpdateMode.SCHEDULED) {
-+            Log.i(TAG, "doWork: Skipped, auto-update mode is $mode")
-+            return Result.success()
-+        }
 +        return try {
-+            val count = withSyncService { it.autoUpdateAllApps() }
-+            Log.i(TAG, "doWork: Auto-update started for $count app(s)")
-+            Result.success()
++            val settings = settingsRepository.getInitial()
++            if (settings.autoUpdateMode != AutoUpdateMode.SCHEDULED) {
++                Log.i(TAG, "doWork: Skipped, auto-update mode is ${settings.autoUpdateMode}")
++                return Result.success()
++            }
++            if (!areConstraintsSatisfied(applicationContext, settings)) {
++                Log.i(TAG, "doWork: Skipped, runtime constraints not satisfied")
++                return Result.success()
++            }
++            val canProceed: suspend () -> Boolean = {
++                val latest = settingsRepository.getInitial()
++                latest.autoUpdateMode == AutoUpdateMode.SCHEDULED &&
++                    areConstraintsSatisfied(applicationContext, latest)
++            }
++            when (
++                val outcome = autoUpdateDispatcher.dispatch(
++                    context = applicationContext,
++                    settings = settings,
++                    canProceed = canProceed,
++                )
++            ) {
++                is AutoUpdateDispatchResult.NoUpdates -> {
++                    Log.i(TAG, "doWork: No updates available")
++                    Result.success()
++                }
++
++                is AutoUpdateDispatchResult.Dispatched -> {
++                    Log.i(
++                        TAG,
++                        "doWork: Auto-update handled ${outcome.totalHandled} app(s) " +
++                            "(cached=${outcome.cachedDispatched}, queued=${outcome.downloadsQueued}, " +
++                            "skipped=${outcome.skippedActive}, stoppedEarly=${outcome.stoppedEarly})",
++                    )
++                    Result.success()
++                }
++
++                is AutoUpdateDispatchResult.ForegroundDenied -> {
++                    Log.w(TAG, "doWork: DownloadService foreground start denied")
++                    retryOrFail()
++                }
++            }
++        } catch (e: TimeoutCancellationException) {
++            Log.w(TAG, "doWork: Auto-update timed out", e)
++            retryOrFail()
 +        } catch (e: CancellationException) {
 +            throw e
 +        } catch (e: Exception) {
 +            Log.e(TAG, "doWork: Auto-update failed", e)
-+            if (runAttemptCount < MAX_RETRIES) Result.retry() else Result.failure()
++            retryOrFail()
 +        }
 +    }
 +
-+    private suspend fun <T> withSyncService(block: suspend (SyncService.Binder) -> T): T {
-+        val context = applicationContext
-+        val bound = CompletableDeferred<SyncService.Binder>()
-+        val connection = Connection(
-+            SyncService::class.java,
-+            onBind = { _, binder -> bound.complete(binder) },
-+        )
-+        connection.bind(context)
-+        try {
-+            val binder = withTimeout(BIND_TIMEOUT) { bound.await() }
-+            return block(binder)
-+        } finally {
-+            try {
-+                connection.unbind(context)
-+            } catch (e: IllegalArgumentException) {
-+                // Service was never bound
-+                Log.w(TAG, "Failed to unbind SyncService", e)
-+            }
-+        }
-+    }
++    private fun retryOrFail(): Result =
++        if (runAttemptCount < MAX_RETRIES) Result.retry() else Result.failure()
 +}
-diff --git a/app/src/main/res/values-fr/strings.xml b/app/src/main/res/values-fr/strings.xml
-index 540ff7b..054f3c2 100644
---- a/app/src/main/res/values-fr/strings.xml
-+++ b/app/src/main/res/values-fr/strings.xml
-@@ -291,4 +291,20 @@
-     <string name="scan_qr_code">Scanner le QR code</string>
-     <string name="qr_camera_permission_required">L\'autorisation d\'utiliser la caméra est requise pour scanner les QR codes</string>
-     <string name="qr_scan_failed">Impossible de scanner le QR code</string>
+diff --git a/app/src/main/res/values-fr/strings_timer.xml b/app/src/main/res/values-fr/strings_timer.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f7910060df1967c070b55337c9eb32aad16b777
+--- /dev/null
++++ b/app/src/main/res/values-fr/strings_timer.xml
+@@ -0,0 +1,22 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources>
 +    <string name="sync_interval">Intervalle de recherche des mises à jour</string>
 +    <string name="every_FORMAT">Toutes les %s</string>
 +    <string name="auto_update_mode_off">Désactivée</string>
@@ -1039,24 +2675,27 @@ index 540ff7b..054f3c2 100644
 +    <string name="auto_update_mode_scheduled">Selon sa propre minuterie</string>
 +    <string name="auto_update_interval">Intervalle d\'installation automatique</string>
 +    <string name="auto_update_network">Réseau pour l\'installation automatique</string>
++    <string name="unmetered_network">Wi-Fi / réseau non facturé</string>
 +    <string name="any_network">Tout réseau</string>
 +    <string name="auto_update_charging">Seulement en charge</string>
 +    <string name="auto_update_charging_DESC">Installer les mises à jour uniquement quand l\'appareil est en charge</string>
 +    <string name="auto_update_idle">Seulement si l\'appareil est inactif</string>
 +    <string name="auto_update_idle_DESC">Installer les mises à jour uniquement quand l\'appareil n\'est pas utilisé (peut beaucoup retarder les installations)</string>
++    <string name="auto_update_battery_note">L\'installation automatique programmée nécessite toujours un niveau de batterie suffisant.</string>
++    <string name="auto_update_sync_never_note">La synchronisation automatique des dépôts est désactivée. La minuterie d\'installation utilise uniquement les dernières données synchronisées.</string>
 +    <string name="duration_hours">Heures</string>
 +    <string name="duration_minutes">Minutes</string>
 +    <string name="duration_too_short_error">L\'intervalle minimum est de 15 minutes</string>
 +    <string name="duration_invalid_error">Heures : 0 à 999, minutes : 0 à 59</string>
- </resources>
-diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
-index d5382b9..16e6583 100644
---- a/app/src/main/res/values/strings.xml
-+++ b/app/src/main/res/values/strings.xml
-@@ -297,4 +297,20 @@
-     <string name="scan_qr_code">Scan QR code</string>
-     <string name="qr_camera_permission_required">Camera permission is required to scan QR codes</string>
-     <string name="qr_scan_failed">Failed to scan QR code</string>
++</resources>
+diff --git a/app/src/main/res/values/strings_timer.xml b/app/src/main/res/values/strings_timer.xml
+new file mode 100644
+index 0000000000000000000000000000000000000000..8922d95bea9574ea7f8e427c84c7e1b0fc77dbb4
+--- /dev/null
++++ b/app/src/main/res/values/strings_timer.xml
+@@ -0,0 +1,22 @@
++<?xml version="1.0" encoding="utf-8"?>
++<resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
 +    <string name="sync_interval">Update check interval</string>
 +    <string name="every_FORMAT">Every %s</string>
 +    <string name="auto_update_mode_off">Disabled</string>
@@ -1064,34 +2703,42 @@ index d5382b9..16e6583 100644
 +    <string name="auto_update_mode_scheduled">On its own schedule</string>
 +    <string name="auto_update_interval">Auto-install interval</string>
 +    <string name="auto_update_network">Network for auto-install</string>
++    <string name="unmetered_network">Wi-Fi / unmetered network</string>
 +    <string name="any_network">Any network</string>
 +    <string name="auto_update_charging">Only while charging</string>
 +    <string name="auto_update_charging_DESC">Install updates only when the device is charging</string>
 +    <string name="auto_update_idle">Only when the device is idle</string>
 +    <string name="auto_update_idle_DESC">Install updates only when the device is not in use (can delay installs a lot)</string>
++    <string name="auto_update_battery_note">Scheduled auto-install always requires sufficient battery level.</string>
++    <string name="auto_update_sync_never_note">Automatic repository sync is disabled. Scheduled auto-install only uses updates from the last synced data.</string>
 +    <string name="duration_hours">Hours</string>
 +    <string name="duration_minutes">Minutes</string>
 +    <string name="duration_too_short_error">The minimum interval is 15 minutes</string>
 +    <string name="duration_invalid_error">Hours: 0 to 999, minutes: 0 to 59</string>
- </resources>
++</resources>
 diff --git a/app/src/test/kotlin/com/looker/droidify/datastore/AutoUpdateSettingsTest.kt b/app/src/test/kotlin/com/looker/droidify/datastore/AutoUpdateSettingsTest.kt
 new file mode 100644
-index 0000000..0d14cf5
+index 0000000000000000000000000000000000000000..47ecf88381fd1e2b94ef3b50809ae86bf1841624
 --- /dev/null
 +++ b/app/src/test/kotlin/com/looker/droidify/datastore/AutoUpdateSettingsTest.kt
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,387 @@
 +package com.looker.droidify.datastore
 +
 +import android.app.Application
++import android.content.Context
 +import android.net.Uri
 +import androidx.datastore.core.DataStore
 +import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 +import androidx.datastore.preferences.core.Preferences
 +import androidx.datastore.preferences.core.edit
++import androidx.test.core.app.ApplicationProvider
 +import androidx.work.NetworkType
++import com.looker.droidify.datastore.exporter.SettingsExporter
 +import com.looker.droidify.datastore.model.AutoUpdateMode
 +import com.looker.droidify.datastore.model.UpdateNetwork
 +import com.looker.droidify.utility.common.Exporter
++import com.looker.droidify.utility.common.extension.MAX_WORK_INTERVAL
++import com.looker.droidify.utility.common.extension.MIN_WORK_INTERVAL
 +import com.looker.droidify.work.AutoUpdateWorker.Companion.toAutoUpdateConstraints
 +import io.mockk.coEvery
 +import io.mockk.mockk
@@ -1099,9 +2746,15 @@ index 0000000..0d14cf5
 +import kotlinx.coroutines.flow.first
 +import kotlinx.coroutines.test.TestScope
 +import kotlinx.coroutines.test.UnconfinedTestDispatcher
++import kotlinx.coroutines.test.advanceUntilIdle
 +import kotlinx.coroutines.test.runTest
++import kotlinx.serialization.json.Json
++import kotlinx.serialization.json.boolean
++import kotlinx.serialization.json.jsonObject
++import kotlinx.serialization.json.jsonPrimitive
 +import org.junit.Assert.assertEquals
 +import org.junit.Assert.assertFalse
++import org.junit.Assert.assertThrows
 +import org.junit.Assert.assertTrue
 +import org.junit.Before
 +import org.junit.Rule
@@ -1110,7 +2763,10 @@ index 0000000..0d14cf5
 +import org.junit.runner.RunWith
 +import org.robolectric.RobolectricTestRunner
 +import org.robolectric.annotation.Config
++import java.io.ByteArrayInputStream
++import java.io.ByteArrayOutputStream
 +import java.io.File
++import kotlin.time.Duration
 +import kotlin.time.Duration.Companion.hours
 +import kotlin.time.Duration.Companion.minutes
 +
@@ -1125,18 +2781,32 @@ index 0000000..0d14cf5
 +    private val testDispatcher = UnconfinedTestDispatcher()
 +    private val testScope = TestScope(testDispatcher)
 +
++    private lateinit var context: Context
 +    private lateinit var dataStore: DataStore<Preferences>
 +    private lateinit var repository: PreferenceSettingsRepository
-+    private lateinit var exporter: Exporter<Settings>
++    private lateinit var mockExporter: Exporter<Settings>
++    private lateinit var realExporter: SettingsExporter
++    private val testJson = Json {
++        ignoreUnknownKeys = true
++        encodeDefaults = true
++        prettyPrint = true
++    }
 +
 +    @Before
 +    fun setup() {
-+        exporter = mockk(relaxed = true)
++        context = ApplicationProvider.getApplicationContext()
++        mockExporter = mockk(relaxed = true)
 +        dataStore = PreferenceDataStoreFactory.create(
 +            scope = testScope,
 +            produceFile = { File(tmpFolder.newFolder(), "test_settings.preferences_pb") },
 +        )
-+        repository = PreferenceSettingsRepository(dataStore, exporter)
++        repository = PreferenceSettingsRepository(dataStore, mockExporter)
++        realExporter = SettingsExporter(
++            context = context,
++            scope = testScope,
++            ioDispatcher = testDispatcher,
++            json = testJson,
++        )
 +    }
 +
 +    @Test
@@ -1155,24 +2825,26 @@ index 0000000..0d14cf5
 +    }
 +
 +    @Test
-+    fun `withConsistentAutoUpdate maps legacy settings`() {
++    fun `withConsistentAutoUpdate maps legacy settings and keeps SCHEDULED safe for export`() {
 +        val legacyOn = Settings(autoUpdate = true).withConsistentAutoUpdate()
 +        assertEquals(AutoUpdateMode.AFTER_SYNC, legacyOn.autoUpdateMode)
 +        assertTrue(legacyOn.autoUpdate)
 +
-+        val off = Settings().withConsistentAutoUpdate()
-+        assertEquals(AutoUpdateMode.OFF, off.autoUpdateMode)
-+        assertFalse(off.autoUpdate)
++        val explicitOff = Settings(autoUpdate = true, autoUpdateMode = AutoUpdateMode.OFF)
++            .withConsistentAutoUpdate(hasExplicitMode = true)
++        assertEquals(AutoUpdateMode.OFF, explicitOff.autoUpdateMode)
++        assertFalse(explicitOff.autoUpdate)
 +
-+        val scheduled = Settings(autoUpdateMode = AutoUpdateMode.SCHEDULED)
-+            .withConsistentAutoUpdate()
++        val scheduled = Settings(autoUpdate = true, autoUpdateMode = AutoUpdateMode.SCHEDULED)
++            .withConsistentAutoUpdate(hasExplicitMode = true)
 +        assertEquals(AutoUpdateMode.SCHEDULED, scheduled.autoUpdateMode)
-+        assertTrue(scheduled.autoUpdate)
++        assertFalse(scheduled.autoUpdate)
 +    }
 +
 +    @Test
-+    fun `defaults of new settings`() = runTest {
++    fun `defaults of new settings preserve v0_7_9 deleteApkOnInstall`() = runTest {
 +        val settings = repository.getInitial()
++        assertTrue(settings.deleteApkOnInstall)
 +        assertEquals(12.hours, settings.syncInterval)
 +        assertEquals(AutoUpdateMode.OFF, settings.autoUpdateMode)
 +        assertFalse(settings.autoUpdate)
@@ -1197,10 +2869,15 @@ index 0000000..0d14cf5
 +    }
 +
 +    @Test
-+    fun `setAutoUpdateMode keeps legacy flag consistent`() = runTest {
++    fun `setAutoUpdateMode mirrors only AFTER_SYNC to legacy flag`() = runTest {
 +        repository.setAutoUpdateMode(AutoUpdateMode.SCHEDULED)
 +        var settings = repository.getInitial()
 +        assertEquals(AutoUpdateMode.SCHEDULED, settings.autoUpdateMode)
++        assertFalse(settings.autoUpdate)
++
++        repository.setAutoUpdateMode(AutoUpdateMode.AFTER_SYNC)
++        settings = repository.getInitial()
++        assertEquals(AutoUpdateMode.AFTER_SYNC, settings.autoUpdateMode)
 +        assertTrue(settings.autoUpdate)
 +
 +        repository.setAutoUpdateMode(AutoUpdateMode.OFF)
@@ -1213,13 +2890,30 @@ index 0000000..0d14cf5
 +    }
 +
 +    @Test
-+    fun `intervals are stored in minutes and coerced to 15 minutes`() = runTest {
++    fun `intervals are stored in minutes and coerced to min and max bounds`() = runTest {
 +        repository.setSyncInterval(2.hours + 30.minutes)
 +        repository.setAutoUpdateInterval(5.minutes)
-+        val settings = repository.getInitial()
++        var settings = repository.getInitial()
 +        assertEquals(2.hours + 30.minutes, settings.syncInterval)
-+        assertEquals(15.minutes, settings.autoUpdateInterval)
++        assertEquals(MIN_WORK_INTERVAL, settings.autoUpdateInterval)
 +        assertEquals(150L, dataStore.data.first()[PreferenceSettingsRepository.SYNC_INTERVAL])
++
++        repository.setSyncInterval(2000.hours)
++        repository.setAutoUpdateInterval(Duration.INFINITE)
++        settings = repository.getInitial()
++        assertEquals(MAX_WORK_INTERVAL, settings.syncInterval)
++        assertEquals(MIN_WORK_INTERVAL, settings.autoUpdateInterval)
++    }
++
++    @Test
++    fun `corrupted datastore interval values are normalized on read`() = runTest {
++        dataStore.edit {
++            it[PreferenceSettingsRepository.SYNC_INTERVAL] = -50L
++            it[PreferenceSettingsRepository.AUTO_UPDATE_INTERVAL] = 1_000_000L
++        }
++        val settings = repository.getInitial()
++        assertEquals(MIN_WORK_INTERVAL, settings.syncInterval)
++        assertEquals(MAX_WORK_INTERVAL, settings.autoUpdateInterval)
 +    }
 +
 +    @Test
@@ -1234,34 +2928,166 @@ index 0000000..0d14cf5
 +    }
 +
 +    @Test
++    fun `SettingsSerializer migrates legacy json and respects explicit OFF mode`() = runTest {
++        val legacyJson = """{"autoUpdate": true}"""
++        val migrated = SettingsSerializer.readFrom(ByteArrayInputStream(legacyJson.toByteArray()))
++        assertEquals(AutoUpdateMode.AFTER_SYNC, migrated.autoUpdateMode)
++        assertTrue(migrated.autoUpdate)
++
++        val explicitOffJson = """{"autoUpdate": true, "autoUpdateMode": "OFF"}"""
++        val explicitOff = SettingsSerializer.readFrom(ByteArrayInputStream(explicitOffJson.toByteArray()))
++        assertEquals(AutoUpdateMode.OFF, explicitOff.autoUpdateMode)
++        assertFalse(explicitOff.autoUpdate)
++    }
++
++    @Test
++    fun `SettingsSerializer writes SCHEDULED with legacy autoUpdate false and coerces intervals`() = runTest {
++        val out = ByteArrayOutputStream()
++        SettingsSerializer.writeTo(
++            Settings(
++                autoUpdate = true,
++                autoUpdateMode = AutoUpdateMode.SCHEDULED,
++                syncInterval = 5.minutes,
++                autoUpdateInterval = 2000.hours,
++            ),
++            out,
++        )
++        val jsonObj = testJson.parseToJsonElement(out.toString(Charsets.UTF_8.name())).jsonObject
++        assertEquals("SCHEDULED", jsonObj["autoUpdateMode"]?.jsonPrimitive?.content)
++        assertFalse(jsonObj["autoUpdate"]!!.jsonPrimitive.boolean)
++
++        val roundTrip = SettingsSerializer.readFrom(ByteArrayInputStream(out.toByteArray()))
++        assertEquals(AutoUpdateMode.SCHEDULED, roundTrip.autoUpdateMode)
++        assertFalse(roundTrip.autoUpdate)
++        assertEquals(MIN_WORK_INTERVAL, roundTrip.syncInterval)
++        assertEquals(MAX_WORK_INTERVAL, roundTrip.autoUpdateInterval)
++    }
++
++    @Test
++    fun `SettingsExporter exports SCHEDULED with autoUpdate false and imports accurately`() = runTest {
++        val file = File(tmpFolder.newFolder(), "settings.json")
++        val uri = Uri.fromFile(file)
++        realExporter.export(
++            Settings(
++                autoUpdate = true,
++                autoUpdateMode = AutoUpdateMode.SCHEDULED,
++                syncInterval = 3.hours,
++                autoUpdateInterval = 1.hours + 15.minutes,
++                autoUpdateNetwork = UpdateNetwork.ANY,
++                autoUpdateCharging = true,
++                autoUpdateIdle = true,
++            ),
++            uri,
++        )
++        testScope.advanceUntilIdle()
++
++        val rawJson = testJson.parseToJsonElement(file.readText()).jsonObject
++        assertEquals("SCHEDULED", rawJson["autoUpdateMode"]?.jsonPrimitive?.content)
++        assertFalse(rawJson["autoUpdate"]!!.jsonPrimitive.boolean)
++
++        val imported = realExporter.import(uri)
++        assertEquals(AutoUpdateMode.SCHEDULED, imported.autoUpdateMode)
++        assertFalse(imported.autoUpdate)
++        assertEquals(3.hours, imported.syncInterval)
++        assertEquals(1.hours + 15.minutes, imported.autoUpdateInterval)
++        assertEquals(UpdateNetwork.ANY, imported.autoUpdateNetwork)
++        assertTrue(imported.autoUpdateCharging)
++        assertTrue(imported.autoUpdateIdle)
++    }
++
++    @Test
++    fun `SettingsExporter handles legacy migration, explicit OFF, and out-of-bounds durations`() = runTest {
++        val dir = tmpFolder.newFolder()
++
++        val legacyFile = File(dir, "legacy.json").apply {
++            writeText("""{"autoUpdate": true}""")
++        }
++        val legacySettings = realExporter.import(Uri.fromFile(legacyFile))
++        assertEquals(AutoUpdateMode.AFTER_SYNC, legacySettings.autoUpdateMode)
++        assertTrue(legacySettings.autoUpdate)
++
++        val explicitOffFile = File(dir, "explicit_off.json").apply {
++            writeText("""{"autoUpdate": true, "autoUpdateMode": "OFF"}""")
++        }
++        val explicitOffSettings = realExporter.import(Uri.fromFile(explicitOffFile))
++        assertEquals(AutoUpdateMode.OFF, explicitOffSettings.autoUpdateMode)
++        assertFalse(explicitOffSettings.autoUpdate)
++
++        val outOfBoundsFile = File(dir, "bounds.json").apply {
++            writeText(
++                """{
++                    "autoUpdateMode": "SCHEDULED",
++                    "syncInterval": "${Duration.INFINITE.toIsoString()}",
++                    "autoUpdateInterval": "-PT10M"
++                }""",
++            )
++        }
++        val coerced = realExporter.import(Uri.fromFile(outOfBoundsFile))
++        assertEquals(MIN_WORK_INTERVAL, coerced.syncInterval)
++        assertEquals(MIN_WORK_INTERVAL, coerced.autoUpdateInterval)
++
++        val negInfFile = File(dir, "neg_inf.json").apply {
++            writeText(
++                """{
++                    "syncInterval": "${(-Duration.INFINITE).toIsoString()}",
++                    "autoUpdateInterval": "PT2000H"
++                }""",
++            )
++        }
++        val negInfCoerced = realExporter.import(Uri.fromFile(negInfFile))
++        assertEquals(MIN_WORK_INTERVAL, negInfCoerced.syncInterval)
++        assertEquals(MAX_WORK_INTERVAL, negInfCoerced.autoUpdateInterval)
++
++        val hugeFile = File(dir, "huge.json").apply {
++            writeText("""{"syncInterval": "PT2000H", "autoUpdateInterval": "PT5M"}""")
++        }
++        val hugeCoerced = realExporter.import(Uri.fromFile(hugeFile))
++        assertEquals(MAX_WORK_INTERVAL, hugeCoerced.syncInterval)
++        assertEquals(MIN_WORK_INTERVAL, hugeCoerced.autoUpdateInterval)
++    }
++
++    @Test
++    fun `SettingsExporter rejects empty, unrecognized, non-object, or malformed json`() {
++        val dir = tmpFolder.newFolder()
++        val invalidPayloads = listOf(
++            "empty.json" to "{}",
++            "unknown.json" to """{"unrelatedKey": 123}""",
++            "array.json" to "[]",
++            "primitive.json" to "\"hello\"",
++            "malformed.json" to "{not valid json",
++        )
++        for ((name, payload) in invalidPayloads) {
++            val file = File(dir, name).apply { writeText(payload) }
++            assertThrows(
++                "Expected IllegalStateException for $name",
++                IllegalStateException::class.java,
++            ) {
++                kotlinx.coroutines.runBlocking {
++                    realExporter.import(Uri.fromFile(file))
++                }
++            }
++        }
++    }
++
++    @Test
++    fun `repository import with real exporter persists explicit OFF without flipping to AFTER_SYNC`() = runTest {
++        val repoWithRealExporter = PreferenceSettingsRepository(dataStore, realExporter)
++        val file = File(tmpFolder.newFolder(), "explicit_off_repo.json").apply {
++            writeText("""{"autoUpdate": true, "autoUpdateMode": "OFF"}""")
++        }
++        repoWithRealExporter.import(Uri.fromFile(file))
++        val settings = repoWithRealExporter.getInitial()
++        assertEquals(AutoUpdateMode.OFF, settings.autoUpdateMode)
++        assertFalse(settings.autoUpdate)
++    }
++
++    @Test
 +    fun `import of a legacy backup maps autoUpdate to AFTER_SYNC`() = runTest {
-+        coEvery { exporter.import(any()) } returns Settings(autoUpdate = true)
++        coEvery { mockExporter.import(any()) } returns Settings(autoUpdate = true)
 +        repository.import(Uri.parse("content://backup"))
 +        val settings = repository.getInitial()
 +        assertEquals(AutoUpdateMode.AFTER_SYNC, settings.autoUpdateMode)
 +        assertTrue(settings.autoUpdate)
-+    }
-+
-+    @Test
-+    fun `import of a new backup keeps every new setting`() = runTest {
-+        val backup = Settings(
-+            autoUpdate = true,
-+            autoUpdateMode = AutoUpdateMode.SCHEDULED,
-+            syncInterval = 3.hours,
-+            autoUpdateInterval = 1.hours + 15.minutes,
-+            autoUpdateNetwork = UpdateNetwork.ANY,
-+            autoUpdateCharging = true,
-+            autoUpdateIdle = true,
-+        )
-+        coEvery { exporter.import(any()) } returns backup
-+        repository.import(Uri.parse("content://backup"))
-+        val settings = repository.getInitial()
-+        assertEquals(AutoUpdateMode.SCHEDULED, settings.autoUpdateMode)
-+        assertEquals(3.hours, settings.syncInterval)
-+        assertEquals(1.hours + 15.minutes, settings.autoUpdateInterval)
-+        assertEquals(UpdateNetwork.ANY, settings.autoUpdateNetwork)
-+        assertTrue(settings.autoUpdateCharging)
-+        assertTrue(settings.autoUpdateIdle)
 +    }
 +
 +    @Test
@@ -1283,14 +3109,913 @@ index 0000000..0d14cf5
 +        assertTrue(custom.requiresBatteryNotLow())
 +    }
 +}
+diff --git a/app/src/test/kotlin/com/looker/droidify/installer/InstallManagerTest.kt b/app/src/test/kotlin/com/looker/droidify/installer/InstallManagerTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0550e4e78ea39a040ec00a461fc26112588be7a
+--- /dev/null
++++ b/app/src/test/kotlin/com/looker/droidify/installer/InstallManagerTest.kt
+@@ -0,0 +1,103 @@
++package com.looker.droidify.installer
++
++import android.app.Application
++import android.content.Context
++import androidx.test.core.app.ApplicationProvider
++import com.looker.droidify.data.model.PackageName
++import com.looker.droidify.datastore.Settings
++import com.looker.droidify.datastore.SettingsRepository
++import com.looker.droidify.installer.installers.Installer
++import com.looker.droidify.installer.model.InstallItem
++import com.looker.droidify.installer.model.InstallState
++import io.mockk.coEvery
++import io.mockk.mockk
++import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.runBlocking
++import kotlinx.coroutines.withTimeout
++import org.junit.Assert.assertEquals
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.annotation.Config
++import java.util.concurrent.CopyOnWriteArrayList
++
++@RunWith(RobolectricTestRunner::class)
++@Config(manifest = Config.NONE, application = Application::class)
++class InstallManagerTest {
++
++    @Test
++    fun `cancelling a pending queued item does not permanently block resubmission`() = runBlocking {
++        val context: Context = ApplicationProvider.getApplicationContext()
++        val settingsRepository = mockk<SettingsRepository>()
++        coEvery { settingsRepository.getInitial() } returns Settings()
++
++        val firstInstallStarted = CompletableDeferred<Unit>()
++        val allowFirstInstallFinish = CompletableDeferred<Unit>()
++        val installedPackages = CopyOnWriteArrayList<String>()
++
++        val fakeInstaller = object : Installer {
++            override suspend fun install(installItem: InstallItem): InstallState {
++                installedPackages += installItem.packageName.name
++                if (installItem.packageName.name == "com.example.first") {
++                    firstInstallStarted.complete(Unit)
++                    allowFirstInstallFinish.await()
++                }
++                return InstallState.Installed
++            }
++
++            override suspend fun uninstall(packageName: PackageName) = Unit
++        }
++
++        val manager = InstallManager(
++            context = context,
++            settingsRepository = settingsRepository,
++            installerFactory = { fakeInstaller },
++        )
++        val runner = launch { manager() }
++
++        val pkg1 = PackageName("com.example.first")
++        val pkg2 = PackageName("com.example.second")
++        val pkgBarrier = PackageName("com.example.barrier")
++        val item1 = InstallItem(pkg1, "First", "first.apk")
++        val item2 = InstallItem(pkg2, "Second", "second.apk")
++        val itemBarrier = InstallItem(pkgBarrier, "Barrier", "barrier.apk")
++
++        try {
++            // Start installing pkg1 and block inside installer.install
++            manager install item1
++            withTimeout(5_000) { firstInstallStarted.await() }
++
++            // Queue pkg2 while pkg1 is actively installing, then cancel pkg2 before it starts
++            manager install item2
++            withTimeout(5_000) {
++                manager.state.first { it[pkg2] == InstallState.Pending }
++            }
++            manager remove pkg2
++
++            // Enqueue a barrier item after pkg2 so we know deterministically when pkg2 has
++            // been popped and skipped by consumeEach before we resubmit pkg2.
++            manager install itemBarrier
++
++            allowFirstInstallFinish.complete(Unit)
++            withTimeout(5_000) {
++                manager.state.first { it[pkgBarrier] == InstallState.Installed }
++            }
++
++            // Re-submit pkg2: before the fix, currentQueue still contained pkg2 and dropped it forever
++            manager install item2
++            withTimeout(5_000) {
++                manager.state.first { it[pkg2] == InstallState.Installed }
++            }
++
++            assertEquals(
++                listOf("com.example.first", "com.example.barrier", "com.example.second"),
++                installedPackages,
++            )
++        } finally {
++            manager.close()
++            runner.cancel()
++        }
++    }
++}
+diff --git a/app/src/test/kotlin/com/looker/droidify/service/DownloadServiceTest.kt b/app/src/test/kotlin/com/looker/droidify/service/DownloadServiceTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e8b1baa3411c50c15c67030110b6372ce0c58e5
+--- /dev/null
++++ b/app/src/test/kotlin/com/looker/droidify/service/DownloadServiceTest.kt
+@@ -0,0 +1,415 @@
++package com.looker.droidify.service
++
++import android.content.Context
++import android.content.Intent
++import android.os.Looper
++import androidx.test.core.app.ApplicationProvider
++import com.looker.droidify.datastore.Settings
++import com.looker.droidify.datastore.SettingsRepository
++import com.looker.droidify.datastore.model.InstallerType
++import com.looker.droidify.installer.InstallManager
++import com.looker.droidify.model.Release
++import com.looker.droidify.model.Repository
++import com.looker.droidify.network.Downloader
++import com.looker.droidify.network.NetworkResponse
++import com.looker.droidify.network.ProgressListener
++import com.looker.droidify.utility.common.cache.Cache
++import okhttp3.Headers
++import dagger.hilt.android.testing.HiltAndroidRule
++import dagger.hilt.android.testing.HiltAndroidTest
++import dagger.hilt.android.testing.HiltTestApplication
++import io.mockk.coEvery
++import io.mockk.coVerify
++import io.mockk.mockk
++import io.mockk.mockkStatic
++import io.mockk.unmockkStatic
++import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.awaitCancellation
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.runBlocking
++import kotlinx.coroutines.withTimeout
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Before
++import org.junit.Rule
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.Robolectric
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.Shadows.shadowOf
++import org.robolectric.android.controller.ServiceController
++import org.robolectric.annotation.Config
++import java.io.File
++import java.util.concurrent.CopyOnWriteArrayList
++
++@HiltAndroidTest
++@RunWith(RobolectricTestRunner::class)
++@Config(application = HiltTestApplication::class)
++class DownloadServiceTest {
++
++    @get:Rule
++    val hiltRule = HiltAndroidRule(this)
++
++    private lateinit var context: Context
++    private lateinit var controller: ServiceController<DownloadService>
++    private lateinit var service: DownloadService
++    private lateinit var binder: DownloadService.Binder
++    private lateinit var settingsRepository: SettingsRepository
++    private lateinit var installer: InstallManager
++
++    private val testRepo = Repository.defaultRepository(
++        address = "https://example.org/repo",
++        name = "Test Repo",
++        description = "",
++        enabled = true,
++        fingerprint = "00".repeat(32),
++    ).copy(id = 1L)
++
++    @Before
++    fun setup() {
++        hiltRule.inject()
++        context = ApplicationProvider.getApplicationContext()
++        controller = Robolectric.buildService(DownloadService::class.java).create()
++        service = controller.get()
++        binder = service.onBind(Intent(context, DownloadService::class.java))
++
++        settingsRepository = mockk()
++        coEvery { settingsRepository.getInitial() } returns Settings(
++            installerType = InstallerType.ROOT,
++        )
++        installer = mockk(relaxed = true)
++
++        service.settingsRepository = settingsRepository
++        service.installer = installer
++    }
++
++    @After
++    fun tearDown() {
++        runCatching { controller.destroy() }
++        unmockkStatic("com.looker.droidify.service.ReleaseFileValidatorKt")
++        File(context.cacheDir, "releases").deleteRecursively()
++        File(context.cacheDir, "partial").deleteRecursively()
++    }
++
++    private fun makeRequest(
++        packageName: String,
++        hash: String,
++        apkName: String = "$packageName.apk",
++    ): DownloadService.EnqueueRequest = DownloadService.EnqueueRequest(
++        packageName = packageName,
++        name = packageName,
++        repository = testRepo,
++        release = Release(
++            selected = true,
++            version = "1.0.0",
++            versionCode = 10L,
++            added = 0L,
++            size = 1024L,
++            minSdkVersion = 23,
++            targetSdkVersion = 34,
++            maxSdkVersion = 0,
++            source = "",
++            release = apkName,
++            hash = hash,
++            hashType = "sha256",
++            signature = "deadbeef",
++            obbMain = "",
++            obbMainHash = "",
++            obbMainHashType = "",
++            obbPatch = "",
++            obbPatchHash = "",
++            obbPatchHashType = "",
++            permissions = emptyList(),
++            features = emptyList(),
++            platforms = listOf("arm64-v8a"),
++            incompatibilities = emptyList(),
++        ),
++        isUpdate = true,
++    )
++
++    private fun fakeDownloader(
++        handler: suspend (url: String, target: File) -> NetworkResponse,
++    ): Downloader = object : Downloader {
++        override suspend fun headCall(
++            url: String,
++            headers: Headers.Builder.() -> Unit,
++        ): NetworkResponse = NetworkResponse.Error.IO(Exception("unused"))
++
++        override suspend fun downloadToFile(
++            url: String,
++            target: File,
++            headers: Headers.Builder.() -> Unit,
++            block: ProgressListener?,
++        ): NetworkResponse = handler(url, target)
++    }
++
++    private fun drainMainLooperUntil(timeoutMs: Long = 5_000L, condition: () -> Boolean) {
++        val deadline = System.currentTimeMillis() + timeoutMs
++        while (!condition()) {
++            shadowOf(Looper.getMainLooper()).idle()
++            if (System.currentTimeMillis() >= deadline) {
++                throw AssertionError("Condition was not met within ${timeoutMs}ms")
++            }
++            Thread.sleep(10)
++        }
++    }
++
++    @Test
++    fun `enqueueBatch stops submitting when canProceed becomes false without cancelling accepted tasks`() = runBlocking {
++        val startedUrls = CopyOnWriteArrayList<String>()
++        val app1Started = CompletableDeferred<Unit>()
++        val releaseApp1 = CompletableDeferred<Unit>()
++        val app2Started = CompletableDeferred<Unit>()
++        val releaseApp2 = CompletableDeferred<Unit>()
++
++        service.downloader = fakeDownloader { url, _ ->
++            startedUrls += url
++            when {
++                url.endsWith("app1.apk") -> {
++                    app1Started.complete(Unit)
++                    releaseApp1.await()
++                    NetworkResponse.Error.IO(Exception("done"))
++                }
++                url.endsWith("app2.apk") -> {
++                    app2Started.complete(Unit)
++                    releaseApp2.await()
++                    NetworkResponse.Error.IO(Exception("done"))
++                }
++                else -> NetworkResponse.Error.IO(Exception("unexpected"))
++            }
++        }
++
++        val req1 = makeRequest("com.example.app1", "a".repeat(64), "app1.apk")
++        val req2 = makeRequest("com.example.app2", "b".repeat(64), "app2.apk")
++        val req3 = makeRequest("com.example.app3", "c".repeat(64), "app3.apk")
++
++        var checks = 0
++        val batchJob = launch(Dispatchers.IO) {
++            val result = binder.enqueueBatch(
++                requests = listOf(req1, req2, req3),
++                skipIfActive = true,
++                canProceed = { checks++ < 2 },
++            )
++            assertEquals(2, result.downloadsQueued)
++            assertEquals(0, result.cachedDispatched)
++            assertTrue(result.stoppedEarly)
++            assertFalse(result.foregroundDenied)
++        }
++
++        drainMainLooperUntil { batchJob.isCompleted && app1Started.isCompleted }
++        batchJob.join()
++
++        // app1 must still be running and app2 queued; app3 must never have been queued
++        assertEquals(listOf("com.example.app2"), binder.downloadState.value.queue)
++        assertTrue(startedUrls.none { it.endsWith("app3.apk") })
++
++        releaseApp1.complete(Unit)
++        drainMainLooperUntil { app2Started.isCompleted }
++        releaseApp2.complete(Unit)
++        drainMainLooperUntil { shadowOf(service).isStoppedBySelf }
++
++        assertEquals(2, startedUrls.size)
++        assertTrue(startedUrls.any { it.endsWith("app1.apk") })
++        assertTrue(startedUrls.any { it.endsWith("app2.apk") })
++        assertTrue(startedUrls.none { it.endsWith("app3.apk") })
++    }
++
++    @Test
++    fun `enqueueBatch rechecks canProceed after invalid cache validation and does not start download`() = runBlocking {
++        val startedUrls = CopyOnWriteArrayList<String>()
++        service.downloader = fakeDownloader { url, _ ->
++            startedUrls += url
++            NetworkResponse.Error.IO(Exception("should not download"))
++        }
++
++        val req = makeRequest("com.example.badcache", "e".repeat(64), "badcache.apk")
++        val cachedFile = Cache.getReleaseFile(context, req.release.cacheFileName)
++        cachedFile.parentFile?.mkdirs()
++        cachedFile.writeText("corrupted-apk-bytes")
++
++        var checks = 0
++        val batchJob = launch(Dispatchers.IO) {
++            val result = binder.enqueueBatch(
++                requests = listOf(req),
++                skipIfActive = true,
++                // First check (before cache validation) allows; second check (after invalid cache validation) stops
++                canProceed = { checks++ == 0 },
++            )
++            assertEquals(0, result.downloadsQueued)
++            assertEquals(0, result.cachedDispatched)
++            assertTrue(result.stoppedEarly)
++        }
++
++        drainMainLooperUntil { batchJob.isCompleted }
++        batchJob.join()
++
++        assertEquals(2, checks)
++        assertFalse("Corrupted cached file must be deleted", cachedFile.exists())
++        assertTrue("No replacement download must start once canProceed returns false", startedUrls.isEmpty())
++    }
++
++    @Test
++    fun `corrupted cached APK is rejected by validatePackage, deleted, and redownloaded`() = runBlocking {
++        val downloadStarted = CompletableDeferred<String>()
++        val releaseDownload = CompletableDeferred<Unit>()
++        service.downloader = fakeDownloader { url, _ ->
++            downloadStarted.complete(url)
++            releaseDownload.await()
++            NetworkResponse.Error.IO(Exception("simulated"))
++        }
++
++        val req = makeRequest("com.example.corrupt", "1".repeat(64), "corrupt.apk")
++        val cachedFile = Cache.getReleaseFile(service, req.release.cacheFileName)
++        cachedFile.writeText("corrupted-not-an-apk")
++        assertTrue(cachedFile.exists())
++
++        var batchResult: DownloadService.EnqueueBatchResult? = null
++        val job = launch(Dispatchers.IO) {
++            batchResult = binder.enqueueBatch(listOf(req), skipIfActive = true)
++        }
++
++        drainMainLooperUntil { job.isCompleted && downloadStarted.isCompleted }
++        job.join()
++
++        assertEquals(0, batchResult?.cachedDispatched)
++        assertEquals(1, batchResult?.downloadsQueued)
++        assertFalse("Corrupted cached APK should be deleted", cachedFile.exists())
++        assertTrue(withTimeout(1_000) { downloadStarted.await() }.endsWith("corrupt.apk"))
++        coVerify(exactly = 0) { installer.install(any()) }
++
++        releaseDownload.complete(Unit)
++        drainMainLooperUntil { shadowOf(service).isStoppedBySelf }
++    }
++
++    @Test
++    fun `skipIfActive is checked before cache lookup even if a cached file exists`() = runBlocking {
++        val app1Started = CompletableDeferred<Unit>()
++        val releaseApp1 = CompletableDeferred<Unit>()
++        service.downloader = fakeDownloader { _, _ ->
++            app1Started.complete(Unit)
++            releaseApp1.await()
++            NetworkResponse.Error.IO(Exception("done"))
++        }
++
++        val req = makeRequest("com.example.active", "2".repeat(64), "active.apk")
++
++        // Start active download first
++        val firstJob = launch(Dispatchers.IO) {
++            binder.enqueueBatch(listOf(req), skipIfActive = true)
++        }
++        drainMainLooperUntil { firstJob.isCompleted && app1Started.isCompleted }
++        firstJob.join()
++
++        // Place a file in cache while download is active
++        val cachedFile = Cache.getReleaseFile(service, req.release.cacheFileName)
++        cachedFile.writeText("stale-cache-file")
++        assertTrue(cachedFile.exists())
++
++        // Second enqueueBatch with skipIfActive=true must skip BEFORE inspecting/deleting cache
++        var secondResult: DownloadService.EnqueueBatchResult? = null
++        val secondJob = launch(Dispatchers.IO) {
++            secondResult = binder.enqueueBatch(listOf(req), skipIfActive = true)
++        }
++        drainMainLooperUntil { secondJob.isCompleted }
++        secondJob.join()
++
++        assertEquals(1, secondResult?.skippedActive)
++        assertEquals(0, secondResult?.cachedDispatched)
++        assertEquals(0, secondResult?.downloadsQueued)
++        assertTrue("Cache file should not be touched when package is already active", cachedFile.exists())
++        coVerify(exactly = 0) { installer.install(any()) }
++
++        releaseApp1.complete(Unit)
++        drainMainLooperUntil { shadowOf(service).isStoppedBySelf }
++    }
++
++    @Test
++    fun `ACTION_CANCEL on task A in an A-B batch without bound client does not kill task B`() = runBlocking {
++        val appAStarted = CompletableDeferred<Unit>()
++        val appBStarted = CompletableDeferred<Unit>()
++        val releaseAppB = CompletableDeferred<Unit>()
++
++        service.downloader = fakeDownloader { url, _ ->
++            when {
++                url.endsWith("appA.apk") -> {
++                    appAStarted.complete(Unit)
++                    awaitCancellation()
++                }
++                url.endsWith("appB.apk") -> {
++                    appBStarted.complete(Unit)
++                    releaseAppB.await()
++                    NetworkResponse.Error.IO(Exception("done"))
++                }
++                else -> NetworkResponse.Error.IO(Exception("unexpected"))
++            }
++        }
++
++        val reqA = makeRequest("com.example.appa", "3".repeat(64), "appA.apk")
++        val reqB = makeRequest("com.example.appb", "4".repeat(64), "appB.apk")
++
++        val job = launch(Dispatchers.IO) {
++            binder.enqueueBatch(listOf(reqA, reqB), skipIfActive = true)
++        }
++        drainMainLooperUntil { job.isCompleted && appAStarted.isCompleted }
++        job.join()
++
++        // Simulate notification Cancel tap while task A is running and task B is queued (no bound client)
++        service.onStartCommand(
++            Intent(context, DownloadService::class.java).setAction(DownloadService.ACTION_CANCEL),
++            0,
++            1,
++        )
++
++        // Service MUST NOT call stopSelf() while task B still needs to run
++        assertFalse(
++            "DownloadService must not stopSelf while queued task B remains",
++            shadowOf(service).isStoppedBySelf,
++        )
++
++        drainMainLooperUntil { appBStarted.isCompleted }
++        assertFalse(shadowOf(service).isStoppedBySelf)
++
++        // Once task B finishes and the queue becomes empty, DownloadService stops itself cleanly
++        releaseAppB.complete(Unit)
++        drainMainLooperUntil { shadowOf(service).isStoppedBySelf }
++        assertTrue(shadowOf(service).isStoppedBySelf)
++    }
++
++    @Test
++    fun `renameTo failure emits Error state and does not invoke publishSuccess`() = runBlocking {
++        mockkStatic("com.looker.droidify.service.ReleaseFileValidatorKt")
++        coEvery {
++            any<Context>().validatePackage(match { it.isFile }, any(), any(), any(), any(), any())
++        } returns ValidationResult.Valid
++
++        service.downloader = fakeDownloader { _, target ->
++            target.writeText("downloaded-apk-bytes")
++            NetworkResponse.Success(200, null, null)
++        }
++
++        val req = makeRequest("com.example.renamefail", "5".repeat(64), "renamefail.apk")
++        // Block renameTo deterministically by placing a non-empty directory at the destination path
++        val releaseFile = Cache.getReleaseFile(service, req.release.cacheFileName)
++        assertTrue(releaseFile.mkdirs())
++        File(releaseFile, "blocker").writeText("keep-dir-non-empty")
++
++        val job = launch(Dispatchers.IO) {
++            binder.enqueueBatch(listOf(req), skipIfActive = true)
++        }
++        drainMainLooperUntil {
++            job.isCompleted && binder.downloadState.value.currentItem is DownloadService.State.Error
++        }
++        job.join()
++
++        val state = binder.downloadState.value.currentItem
++        assertEquals(DownloadService.State.Error(req.packageName), state)
++        assertFalse(
++            "Partial file must be deleted when renameTo fails",
++            Cache.getPartialReleaseFile(service, req.release.cacheFileName).exists(),
++        )
++        coVerify(exactly = 0) { installer.install(any()) }
++    }
++}
+diff --git a/app/src/test/kotlin/com/looker/droidify/service/SyncServiceTest.kt b/app/src/test/kotlin/com/looker/droidify/service/SyncServiceTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..50f797e7a12ecbf6062d8355aa3a8cb2c28dc11e
+--- /dev/null
++++ b/app/src/test/kotlin/com/looker/droidify/service/SyncServiceTest.kt
+@@ -0,0 +1,362 @@
++package com.looker.droidify.service
++
++import android.app.Application
++import android.content.ComponentName
++import android.content.Context
++import android.content.Intent
++import android.os.Looper
++import androidx.test.core.app.ApplicationProvider
++import com.looker.droidify.database.Database
++import com.looker.droidify.datastore.Settings
++import com.looker.droidify.datastore.SettingsRepository
++import com.looker.droidify.datastore.model.AutoUpdateMode
++import com.looker.droidify.index.RepositoryUpdater
++import com.looker.droidify.model.ProductItem
++import com.looker.droidify.model.Release
++import com.looker.droidify.model.Repository
++import com.looker.droidify.utility.common.result.Result
++import com.looker.droidify.work.AutoUpdateDispatcher
++import dagger.hilt.android.testing.HiltAndroidRule
++import dagger.hilt.android.testing.HiltAndroidTest
++import dagger.hilt.android.testing.HiltTestApplication
++import io.mockk.coEvery
++import io.mockk.coVerify
++import io.mockk.every
++import io.mockk.mockk
++import io.mockk.mockkObject
++import io.mockk.slot
++import io.mockk.unmockkObject
++import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.flow.filterIsInstance
++import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.runBlocking
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Before
++import org.junit.Rule
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.Robolectric
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.Shadows.shadowOf
++import org.robolectric.android.controller.ServiceController
++import org.robolectric.annotation.Config
++import java.util.concurrent.atomic.AtomicBoolean
++
++@HiltAndroidTest
++@RunWith(RobolectricTestRunner::class)
++@Config(application = HiltTestApplication::class)
++class SyncServiceTest {
++
++    @get:Rule
++    val hiltRule = HiltAndroidRule(this)
++
++    private lateinit var context: Context
++    private lateinit var controller: ServiceController<SyncService>
++    private lateinit var service: SyncService
++    private lateinit var binder: SyncService.Binder
++    private lateinit var settingsRepository: SettingsRepository
++    private lateinit var downloadBinder: DownloadService.Binder
++
++    private val sampleUpdate = ProductItem(
++        repositoryId = 1L,
++        packageName = "com.example.update",
++        name = "Example Update",
++        summary = "",
++        icon = "",
++        metadataIcon = "",
++        version = "2.0",
++        installedVersion = "1.0",
++        compatible = true,
++        canUpdate = true,
++        matchRank = 0,
++    )
++
++    private val sampleRequest = DownloadService.EnqueueRequest(
++        packageName = "com.example.update",
++        name = "Example Update",
++        repository = Repository.defaultRepository(
++            address = "https://example.org/repo",
++            name = "Repo",
++            description = "",
++            enabled = true,
++            fingerprint = "00".repeat(32),
++        ).copy(id = 1L),
++        release = Release(
++            selected = true,
++            version = "2.0",
++            versionCode = 20L,
++            added = 0L,
++            size = 1024L,
++            minSdkVersion = 23,
++            targetSdkVersion = 34,
++            maxSdkVersion = 0,
++            source = "",
++            release = "update.apk",
++            hash = "a".repeat(64),
++            hashType = "sha256",
++            signature = "deadbeef",
++            obbMain = "",
++            obbMainHash = "",
++            obbMainHashType = "",
++            obbPatch = "",
++            obbPatchHash = "",
++            obbPatchHashType = "",
++            permissions = emptyList(),
++            features = emptyList(),
++            platforms = listOf("arm64-v8a"),
++            incompatibilities = emptyList(),
++        ),
++        isUpdate = true,
++    )
++
++    @Before
++    fun setup() {
++        hiltRule.inject()
++        context = ApplicationProvider.getApplicationContext()
++
++        downloadBinder = mockk(relaxed = true)
++        coEvery {
++            downloadBinder.enqueueBatch(any(), any(), any())
++        } returns DownloadService.EnqueueBatchResult(downloadsQueued = 1)
++
++        shadowOf(context as Application).setComponentNameAndServiceForBindService(
++            ComponentName(context, DownloadService::class.java),
++            downloadBinder,
++        )
++
++        mockkObject(Database.ProductAdapter)
++        coEvery { Database.ProductAdapter.getUpdates(any()) } returns listOf(sampleUpdate)
++
++        mockkObject(AutoUpdateDispatcher.Companion)
++        coEvery { AutoUpdateDispatcher.resolveUpdates(any(), any()) } returns listOf(sampleRequest)
++
++        controller = Robolectric.buildService(SyncService::class.java).create()
++        service = controller.get()
++        binder = service.onBind(Intent(context, SyncService::class.java))
++
++        settingsRepository = mockk()
++        service.settingsRepository = settingsRepository
++    }
++
++    @After
++    fun tearDown() {
++        runCatching { controller.destroy() }
++        unmockkObject(Database.ProductAdapter)
++        unmockkObject(AutoUpdateDispatcher.Companion)
++    }
++
++    private fun drainMainLooperUntil(timeoutMs: Long = 5_000L, condition: () -> Boolean) {
++        val deadline = System.currentTimeMillis() + timeoutMs
++        while (!condition()) {
++            shadowOf(Looper.getMainLooper()).idle()
++            if (System.currentTimeMillis() >= deadline) {
++                throw AssertionError("Condition was not met within ${timeoutMs}ms")
++            }
++            Thread.sleep(10)
++        }
++    }
++
++    @Test
++    fun `handleUpdates triggers AFTER_SYNC when cycle completes without cancellation`() = runBlocking {
++        val afterSyncSettings = Settings(autoUpdateMode = AutoUpdateMode.AFTER_SYNC, notifyUpdate = false)
++        coEvery { settingsRepository.getInitial() } returns afterSyncSettings
++
++        val handleJob = launch(Dispatchers.Default) {
++            service.handleUpdatesForCycle(
++                settings = afterSyncSettings,
++                hadSuccessfulRepo = true,
++                autoCycle = true,
++            )
++        }
++        drainMainLooperUntil { handleJob.isCompleted }
++        handleJob.join()
++
++        coVerify(exactly = 1) { downloadBinder.enqueueBatch(listOf(sampleRequest), true, any()) }
++    }
++
++    @Test
++    fun `ACTION_CANCEL received while handleUpdates is suspended blocks AFTER_SYNC`() = runBlocking {
++        val afterSyncSettings = Settings(autoUpdateMode = AutoUpdateMode.AFTER_SYNC, notifyUpdate = false)
++        val enteredHandleUpdates = CompletableDeferred<Unit>()
++        val allowResume = CompletableDeferred<Unit>()
++        val pausedOnce = AtomicBoolean(false)
++
++        coEvery { settingsRepository.getInitial() } coAnswers {
++            if (pausedOnce.compareAndSet(false, true)) {
++                enteredHandleUpdates.complete(Unit)
++                allowResume.await()
++            }
++            afterSyncSettings
++        }
++
++        val handleJob = launch(Dispatchers.Default) {
++            service.handleUpdatesForCycle(
++                settings = afterSyncSettings,
++                hadSuccessfulRepo = true,
++                autoCycle = false,
++            )
++        }
++
++        drainMainLooperUntil { enteredHandleUpdates.isCompleted }
++
++        // Cancellation arrives while handleUpdates is suspended reading settings/DB
++        service.onStartCommand(
++            Intent(context, SyncService::class.java).setAction(SyncService.ACTION_CANCEL),
++            0,
++            1,
++        )
++
++        allowResume.complete(Unit)
++        drainMainLooperUntil { handleJob.isCompleted }
++        handleJob.join()
++
++        coVerify(exactly = 0) { downloadBinder.enqueueBatch(any(), any(), any()) }
++    }
++
++    @Test
++    fun `cancelAuto received while handleUpdates is suspended blocks AFTER_SYNC`() = runBlocking {
++        val afterSyncSettings = Settings(autoUpdateMode = AutoUpdateMode.AFTER_SYNC, notifyUpdate = false)
++        val enteredHandleUpdates = CompletableDeferred<Unit>()
++        val allowResume = CompletableDeferred<Unit>()
++        val pausedOnce = AtomicBoolean(false)
++
++        coEvery { settingsRepository.getInitial() } coAnswers {
++            if (pausedOnce.compareAndSet(false, true)) {
++                enteredHandleUpdates.complete(Unit)
++                allowResume.await()
++            }
++            afterSyncSettings
++        }
++
++        val handleJob = launch(Dispatchers.Default) {
++            service.handleUpdatesForCycle(
++                settings = afterSyncSettings,
++                hadSuccessfulRepo = true,
++                autoCycle = true,
++            )
++        }
++
++        drainMainLooperUntil { enteredHandleUpdates.isCompleted }
++
++        // Auto-sync JobService stops while handleUpdates is suspended
++        binder.cancelAuto()
++
++        allowResume.complete(Unit)
++        drainMainLooperUntil { handleJob.isCompleted }
++        handleJob.join()
++
++        coVerify(exactly = 0) { downloadBinder.enqueueBatch(any(), any(), any()) }
++    }
++
++    @Test
++    fun `handleUpdates does not trigger AFTER_SYNC when no repository succeeded`() = runBlocking {
++        val afterSyncSettings = Settings(autoUpdateMode = AutoUpdateMode.AFTER_SYNC, notifyUpdate = false)
++        coEvery { settingsRepository.getInitial() } returns afterSyncSettings
++
++        val handleJob = launch(Dispatchers.Default) {
++            service.handleUpdatesForCycle(
++                settings = afterSyncSettings,
++                hadSuccessfulRepo = false,
++                autoCycle = true,
++            )
++        }
++        drainMainLooperUntil { handleJob.isCompleted }
++        handleJob.join()
++
++        coVerify(exactly = 0) { downloadBinder.enqueueBatch(any(), any(), any()) }
++    }
++
++    @Test
++    fun `two repositories with progress updates complete both repos emit Finish and run AFTER_SYNC`() = runBlocking {
++        val afterSyncSettings = Settings(
++            autoUpdateMode = AutoUpdateMode.AFTER_SYNC,
++            notifyUpdate = false,
++            dlStatsEnabled = false,
++            rbLogsEnabled = false,
++        )
++        coEvery { settingsRepository.getInitial() } returns afterSyncSettings
++
++        val repo1 = sampleRequest.repository.copy(id = 1L, name = "Repo One")
++        val repo2 = sampleRequest.repository.copy(id = 2L, name = "Repo Two")
++        val updatedRepos = mutableListOf<Long>()
++
++        mockkObject(Database.RepositoryAdapter)
++        mockkObject(RepositoryUpdater)
++        try {
++            every { Database.RepositoryAdapter.getAll() } returns listOf(repo1, repo2)
++            every { Database.RepositoryAdapter.get(1L) } returns repo1
++            every { Database.RepositoryAdapter.get(2L) } returns repo2
++            coEvery {
++                RepositoryUpdater.update(any(), any(), any(), any())
++            } coAnswers {
++                val repo = secondArg<Repository>()
++                val callback = arg<(RepositoryUpdater.Stage, Long, Long?) -> Unit>(3)
++                updatedRepos.add(repo.id)
++                // Publish progress updates so publishForegroundState replaces currentTask via copy(...)
++                callback(RepositoryUpdater.Stage.DOWNLOAD, 512L, 1024L)
++                Thread.sleep(500)
++                callback(RepositoryUpdater.Stage.PROCESS, 1024L, 1024L)
++                Result.Success(true)
++            }
++
++            val finishReceived = CompletableDeferred<Unit>()
++            val collector = launch(Dispatchers.Default) {
++                binder.state.filterIsInstance<SyncService.State.Finish>().first()
++                finishReceived.complete(Unit)
++            }
++            // Let collector subscribe to SharedFlow
++            Thread.sleep(50)
++
++            binder.sync(SyncService.SyncRequest.MANUAL)
++
++            drainMainLooperUntil(timeoutMs = 10_000L) { finishReceived.isCompleted }
++            collector.join()
++
++            assertEquals(listOf(1L, 2L), updatedRepos)
++            coVerify(exactly = 1) { downloadBinder.enqueueBatch(listOf(sampleRequest), true, any()) }
++        } finally {
++            unmockkObject(RepositoryUpdater)
++            unmockkObject(Database.RepositoryAdapter)
++        }
++    }
++
++    @Test
++    fun `AFTER_SYNC canProceed returns false when cancelAuto or OFF happens during submission`() = runBlocking {
++        var currentSettings = Settings(autoUpdateMode = AutoUpdateMode.AFTER_SYNC, notifyUpdate = false)
++        coEvery { settingsRepository.getInitial() } answers { currentSettings }
++
++        val canProceedSlot = slot<suspend () -> Boolean>()
++        var canProceedAfterCancel = true
++        var canProceedAfterOff = true
++
++        coEvery {
++            downloadBinder.enqueueBatch(any(), any(), capture(canProceedSlot))
++        } coAnswers {
++            // Simulate user switching mode to OFF during batch submission
++            currentSettings = currentSettings.copy(autoUpdateMode = AutoUpdateMode.OFF)
++            canProceedAfterOff = canProceedSlot.captured.invoke()
++            // Restore mode and simulate late cancelAuto after started == Started.NO
++            currentSettings = currentSettings.copy(autoUpdateMode = AutoUpdateMode.AFTER_SYNC)
++            binder.cancelAuto()
++            canProceedAfterCancel = canProceedSlot.captured.invoke()
++            DownloadService.EnqueueBatchResult(stoppedEarly = true)
++        }
++
++        val handleJob = launch(Dispatchers.Default) {
++            service.handleUpdatesForCycle(
++                settings = currentSettings,
++                hadSuccessfulRepo = true,
++                autoCycle = true,
++            )
++        }
++        drainMainLooperUntil { handleJob.isCompleted }
++        handleJob.join()
++
++        assertFalse("canProceed must return false once mode is switched to OFF", canProceedAfterOff)
++        assertFalse("canProceed must return false once cancelAuto is called during submission", canProceedAfterCancel)
++    }
++}
 diff --git a/app/src/test/kotlin/com/looker/droidify/utility/WorkIntervalTest.kt b/app/src/test/kotlin/com/looker/droidify/utility/WorkIntervalTest.kt
 new file mode 100644
-index 0000000..acccf44
+index 0000000000000000000000000000000000000000..daff75b15eafdfd9ccb0f2fb9dae9c2f5cb4626a
 --- /dev/null
 +++ b/app/src/test/kotlin/com/looker/droidify/utility/WorkIntervalTest.kt
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,87 @@
 +package com.looker.droidify.utility
 +
++import com.looker.droidify.utility.common.extension.MAX_WORK_INTERVAL
 +import com.looker.droidify.utility.common.extension.MIN_WORK_INTERVAL
 +import com.looker.droidify.utility.common.extension.coerceToWorkInterval
 +import com.looker.droidify.utility.common.extension.formatHoursMinutes
@@ -1314,10 +4039,27 @@ index 0000000..acccf44
 +    }
 +
 +    @Test
-+    fun `intervals of 15 minutes or more are kept`() {
++    fun `negative and non-finite intervals fall back to minimum interval`() {
++        assertEquals(MIN_WORK_INTERVAL, (-1.seconds).coerceToWorkInterval())
++        assertEquals(MIN_WORK_INTERVAL, (-24.hours).coerceToWorkInterval())
++        assertEquals(MIN_WORK_INTERVAL, Duration.INFINITE.coerceToWorkInterval())
++        assertEquals(MIN_WORK_INTERVAL, (-Duration.INFINITE).coerceToWorkInterval())
++    }
++
++    @Test
++    fun `intervals above maximum are clamped to 999 h 59`() {
++        assertEquals(999.hours + 59.minutes, MAX_WORK_INTERVAL)
++        assertEquals(MAX_WORK_INTERVAL, (999.hours + 60.minutes).coerceToWorkInterval())
++        assertEquals(MAX_WORK_INTERVAL, 1000.hours.coerceToWorkInterval())
++        assertEquals(MAX_WORK_INTERVAL, 10_000.hours.coerceToWorkInterval())
++    }
++
++    @Test
++    fun `intervals within valid range are kept`() {
 +        assertEquals(15.minutes, 15.minutes.coerceToWorkInterval())
 +        assertEquals(2.hours + 30.minutes, (2.hours + 30.minutes).coerceToWorkInterval())
 +        assertEquals(999.hours, 999.hours.coerceToWorkInterval())
++        assertEquals(MAX_WORK_INTERVAL, MAX_WORK_INTERVAL.coerceToWorkInterval())
 +    }
 +
 +    @Test
@@ -1328,7 +4070,8 @@ index 0000000..acccf44
 +        assertEquals("24 h", 24.hours.formatHoursMinutes())
 +        assertEquals("45 min", 45.minutes.formatHoursMinutes())
 +        assertEquals("15 min", 15.minutes.formatHoursMinutes())
-+        assertEquals("999 h 59", (999.hours + 59.minutes).formatHoursMinutes())
++        assertEquals("999 h 59", MAX_WORK_INTERVAL.formatHoursMinutes())
++        assertEquals("15 min", Duration.INFINITE.formatHoursMinutes())
 +    }
 +
 +    @Test
@@ -1339,19 +4082,406 @@ index 0000000..acccf44
 +        assertEquals(Duration.ZERO, parseHoursMinutes("", ""))
 +        assertEquals(10.minutes, parseHoursMinutes("0", "10"))
 +        assertEquals(999.hours + 59.minutes, parseHoursMinutes("999", "59"))
++        assertEquals(3.hours + 5.minutes, parseHoursMinutes(" 3 ", " 05 "))
 +    }
 +
 +    @Test
-+    fun `parse rejects out of range or invalid values`() {
++    fun `parse rejects signs, non-digits, and out of range values`() {
 +        assertNull(parseHoursMinutes("1000", "0"))
 +        assertNull(parseHoursMinutes("0", "60"))
++        assertNull(parseHoursMinutes("0", "120"))
 +        assertNull(parseHoursMinutes("-1", "0"))
++        assertNull(parseHoursMinutes("-0", "15"))
++        assertNull(parseHoursMinutes("+1", "0"))
++        assertNull(parseHoursMinutes("0", "+15"))
++        assertNull(parseHoursMinutes("1.5", "0"))
 +        assertNull(parseHoursMinutes("abc", "0"))
 +        assertNull(parseHoursMinutes("1", "x"))
++        assertNull(parseHoursMinutes("12a", "0"))
++    }
++}
+diff --git a/app/src/test/kotlin/com/looker/droidify/work/AutoUpdateWorkerTest.kt b/app/src/test/kotlin/com/looker/droidify/work/AutoUpdateWorkerTest.kt
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4e29940f8e4bbace8cb09ef4007ec7c6953c7b7
+--- /dev/null
++++ b/app/src/test/kotlin/com/looker/droidify/work/AutoUpdateWorkerTest.kt
+@@ -0,0 +1,374 @@
++package com.looker.droidify.work
++
++import android.annotation.SuppressLint
++import android.app.Application
++import android.content.Context
++import android.net.ConnectivityManager
++import android.net.NetworkCapabilities
++import android.net.NetworkInfo
++import android.os.BatteryManager
++import android.os.PowerManager
++import androidx.test.core.app.ApplicationProvider
++import androidx.work.ListenableWorker
++import androidx.work.NetworkType
++import androidx.work.WorkerParameters
++import com.looker.droidify.datastore.Settings
++import com.looker.droidify.datastore.SettingsRepository
++import com.looker.droidify.datastore.model.AutoUpdateMode
++import com.looker.droidify.datastore.model.UpdateNetwork
++import com.looker.droidify.utility.common.extension.MAX_WORK_INTERVAL
++import com.looker.droidify.utility.common.extension.MIN_WORK_INTERVAL
++import com.looker.droidify.work.AutoUpdateWorker.Companion.toAutoUpdateConstraints
++import io.mockk.coEvery
++import io.mockk.coVerify
++import io.mockk.every
++import io.mockk.mockk
++import io.mockk.slot
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.test.runTest
++import kotlinx.coroutines.withTimeout
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Assert.fail
++import org.junit.Before
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.Shadows.shadowOf
++import org.robolectric.annotation.Config
++import org.robolectric.shadows.ShadowNetworkCapabilities
++import org.robolectric.shadows.ShadowNetworkInfo
++import java.io.IOException
++import kotlin.time.Duration.Companion.hours
++import kotlin.time.Duration.Companion.minutes
++
++@Suppress("DEPRECATION")
++@RunWith(RobolectricTestRunner::class)
++@Config(manifest = Config.NONE, application = Application::class)
++class AutoUpdateWorkerTest {
++
++    private lateinit var context: Context
++    private lateinit var settingsRepository: SettingsRepository
++    private lateinit var dispatcher: AutoUpdateDispatcher
++    private lateinit var connectivityManager: ConnectivityManager
++    private lateinit var batteryManager: BatteryManager
++    private lateinit var powerManager: PowerManager
++
++    @Before
++    fun setup() {
++        context = ApplicationProvider.getApplicationContext()
++        settingsRepository = mockk()
++        dispatcher = mockk()
++        connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
++        batteryManager = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
++        powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
++        configureNetwork(connected = true, metered = false)
++        shadowOf(batteryManager).setIsCharging(true)
++        shadowOf(powerManager).setIsInteractive(false)
++        shadowOf(powerManager).setIsDeviceIdleMode(false)
++    }
++
++    @Suppress("DEPRECATION")
++    private fun configureNetwork(connected: Boolean, metered: Boolean) {
++        val shadowCm = shadowOf(connectivityManager)
++        if (!connected) {
++            shadowCm.setDefaultNetworkActive(false)
++            shadowCm.setActiveNetworkInfo(null)
++            connectivityManager.activeNetwork?.let { network ->
++                shadowCm.setNetworkCapabilities(network, ShadowNetworkCapabilities.newInstance())
++            }
++            return
++        }
++        val type = if (metered) ConnectivityManager.TYPE_MOBILE else ConnectivityManager.TYPE_WIFI
++        shadowCm.setActiveNetworkInfo(
++            ShadowNetworkInfo.newInstance(
++                NetworkInfo.DetailedState.CONNECTED,
++                type,
++                0,
++                true,
++                NetworkInfo.State.CONNECTED,
++            ),
++        )
++        shadowCm.setDefaultNetworkActive(true)
++        val caps = ShadowNetworkCapabilities.newInstance()
++        shadowOf(caps).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
++        if (!metered) {
++            shadowOf(caps).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
++            shadowOf(caps).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
++        } else {
++            shadowOf(caps).addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
++        }
++        connectivityManager.activeNetwork?.let { network ->
++            shadowCm.setNetworkCapabilities(network, caps)
++        }
++    }
++
++    private fun createWorker(runAttemptCount: Int = 0): AutoUpdateWorker {
++        val params = mockk<WorkerParameters>(relaxed = true)
++        every { params.runAttemptCount } returns runAttemptCount
++        return AutoUpdateWorker(context, params, settingsRepository, dispatcher)
++    }
++
++    @Test
++    fun `doWork succeeds without binding when mode is OFF or AFTER_SYNC`() = runTest {
++        for (mode in listOf(AutoUpdateMode.OFF, AutoUpdateMode.AFTER_SYNC)) {
++            coEvery { settingsRepository.getInitial() } returns Settings(autoUpdateMode = mode)
++            val result = createWorker().doWork()
++            assertEquals(ListenableWorker.Result.success(), result)
++        }
++        coVerify(exactly = 0) { dispatcher.dispatch(any(), any(), any()) }
++    }
++
++    @Test
++    fun `doWork skips dispatch when runtime constraints are not satisfied`() = runTest {
++        configureNetwork(connected = true, metered = true)
++        coEvery { settingsRepository.getInitial() } returns Settings(
++            autoUpdateMode = AutoUpdateMode.SCHEDULED,
++            autoUpdateNetwork = UpdateNetwork.WIFI_ONLY,
++        )
++
++        val result = createWorker().doWork()
++        assertEquals(ListenableWorker.Result.success(), result)
++        coVerify(exactly = 0) { dispatcher.dispatch(any(), any(), any()) }
++    }
++
++    @Test
++    fun `doWork passes live canProceed predicate that re-checks mode and constraints`() = runTest {
++        var currentSettings = Settings(
++            autoUpdateMode = AutoUpdateMode.SCHEDULED,
++            autoUpdateNetwork = UpdateNetwork.WIFI_ONLY,
++            autoUpdateCharging = true,
++            autoUpdateIdle = true,
++        )
++        coEvery { settingsRepository.getInitial() } answers { currentSettings }
++        val predicateSlot = slot<suspend () -> Boolean>()
++        coEvery {
++            dispatcher.dispatch(any(), any(), capture(predicateSlot))
++        } returns AutoUpdateDispatchResult.NoUpdates
++
++        assertEquals(ListenableWorker.Result.success(), createWorker().doWork())
++
++        val canProceed = predicateSlot.captured
++        assertTrue(canProceed())
++
++        // Changing mode away from SCHEDULED stops further submissions
++        currentSettings = currentSettings.copy(autoUpdateMode = AutoUpdateMode.OFF)
++        assertFalse(canProceed())
++        currentSettings = currentSettings.copy(autoUpdateMode = AutoUpdateMode.SCHEDULED)
++        assertTrue(canProceed())
++
++        // Losing charging stops further submissions
++        shadowOf(batteryManager).setIsCharging(false)
++        assertFalse(canProceed())
++        shadowOf(batteryManager).setIsCharging(true)
++        assertTrue(canProceed())
++
++        // Becoming interactive (and not in Doze) stops further submissions
++        shadowOf(powerManager).setIsInteractive(true)
++        assertFalse(canProceed())
++        shadowOf(powerManager).setIsDeviceIdleMode(true)
++        assertTrue(canProceed())
++
++        // Switching to metered network with WIFI_ONLY stops further submissions
++        configureNetwork(connected = true, metered = true)
++        assertFalse(canProceed())
++    }
++
++    @Test
++    fun `areConstraintsSatisfied evaluates network, charging, and idle accurately`() {
++        val wifiOnly = Settings(
++            autoUpdateMode = AutoUpdateMode.SCHEDULED,
++            autoUpdateNetwork = UpdateNetwork.WIFI_ONLY,
++        )
++        val anyNet = Settings(
++            autoUpdateMode = AutoUpdateMode.SCHEDULED,
++            autoUpdateNetwork = UpdateNetwork.ANY,
++        )
++
++        configureNetwork(connected = true, metered = false)
++        assertTrue(AutoUpdateWorker.areConstraintsSatisfied(context, wifiOnly))
++        assertTrue(AutoUpdateWorker.areConstraintsSatisfied(context, anyNet))
++
++        configureNetwork(connected = true, metered = true)
++        assertFalse(AutoUpdateWorker.areConstraintsSatisfied(context, wifiOnly))
++        assertTrue(AutoUpdateWorker.areConstraintsSatisfied(context, anyNet))
++
++        configureNetwork(connected = false, metered = false)
++        assertFalse(AutoUpdateWorker.areConstraintsSatisfied(context, wifiOnly))
++        assertFalse(AutoUpdateWorker.areConstraintsSatisfied(context, anyNet))
++
++        configureNetwork(connected = true, metered = false)
++        shadowOf(batteryManager).setIsCharging(false)
++        assertFalse(
++            AutoUpdateWorker.areConstraintsSatisfied(
++                context,
++                wifiOnly.copy(autoUpdateCharging = true),
++            ),
++        )
++        shadowOf(batteryManager).setIsCharging(true)
++        assertTrue(
++            AutoUpdateWorker.areConstraintsSatisfied(
++                context,
++                wifiOnly.copy(autoUpdateCharging = true),
++            ),
++        )
++
++        shadowOf(powerManager).setIsInteractive(true)
++        shadowOf(powerManager).setIsDeviceIdleMode(false)
++        assertFalse(
++            AutoUpdateWorker.areConstraintsSatisfied(
++                context,
++                wifiOnly.copy(autoUpdateIdle = true),
++            ),
++        )
++        shadowOf(powerManager).setIsInteractive(false)
++        assertTrue(
++            AutoUpdateWorker.areConstraintsSatisfied(
++                context,
++                wifiOnly.copy(autoUpdateIdle = true),
++            ),
++        )
++    }
++
++    @Test
++    fun `doWork succeeds when scheduled updates are dispatched or none exist`() = runTest {
++        val settings = Settings(autoUpdateMode = AutoUpdateMode.SCHEDULED)
++        coEvery { settingsRepository.getInitial() } returns settings
++
++        coEvery { dispatcher.dispatch(any(), settings, any()) } returns AutoUpdateDispatchResult.NoUpdates
++        assertEquals(ListenableWorker.Result.success(), createWorker().doWork())
++
++        coEvery { dispatcher.dispatch(any(), settings, any()) } returns AutoUpdateDispatchResult.Dispatched(
++            cachedDispatched = 1,
++            downloadsQueued = 2,
++            skippedActive = 1,
++        )
++        assertEquals(ListenableWorker.Result.success(), createWorker().doWork())
++    }
++
++    @Test
++    fun `doWork retries up to MAX_RETRIES on TimeoutCancellationException then fails`() = runTest {
++        val settings = Settings(autoUpdateMode = AutoUpdateMode.SCHEDULED)
++        coEvery { settingsRepository.getInitial() } returns settings
++        coEvery { dispatcher.dispatch(any(), settings, any()) } coAnswers {
++            withTimeout(1) { delay(10_000) }
++            AutoUpdateDispatchResult.NoUpdates
++        }
++
++        assertEquals(
++            ListenableWorker.Result.retry(),
++            createWorker(runAttemptCount = 0).doWork(),
++        )
++        assertEquals(
++            ListenableWorker.Result.retry(),
++            createWorker(runAttemptCount = AutoUpdateWorker.MAX_RETRIES - 1).doWork(),
++        )
++        assertEquals(
++            ListenableWorker.Result.failure(),
++            createWorker(runAttemptCount = AutoUpdateWorker.MAX_RETRIES).doWork(),
++        )
++    }
++
++    @Test
++    fun `doWork retries up to MAX_RETRIES on foreground denial and settings read errors`() = runTest {
++        val settings = Settings(autoUpdateMode = AutoUpdateMode.SCHEDULED)
++        coEvery { settingsRepository.getInitial() } returns settings
++        coEvery { dispatcher.dispatch(any(), settings, any()) } returns AutoUpdateDispatchResult.ForegroundDenied
++
++        assertEquals(
++            ListenableWorker.Result.retry(),
++            createWorker(runAttemptCount = 0).doWork(),
++        )
++        assertEquals(
++            ListenableWorker.Result.failure(),
++            createWorker(runAttemptCount = AutoUpdateWorker.MAX_RETRIES).doWork(),
++        )
++
++        coEvery { settingsRepository.getInitial() } throws IOException("datastore read error")
++        assertEquals(
++            ListenableWorker.Result.retry(),
++            createWorker(runAttemptCount = 0).doWork(),
++        )
++        assertEquals(
++            ListenableWorker.Result.failure(),
++            createWorker(runAttemptCount = AutoUpdateWorker.MAX_RETRIES).doWork(),
++        )
++    }
++
++    @Test
++    fun `doWork propagates regular CancellationException`() = runTest {
++        val settings = Settings(autoUpdateMode = AutoUpdateMode.SCHEDULED)
++        coEvery { settingsRepository.getInitial() } returns settings
++        coEvery { dispatcher.dispatch(any(), settings, any()) } throws CancellationException("worker stopped")
++
++        try {
++            createWorker().doWork()
++            fail("Expected CancellationException to propagate")
++        } catch (_: CancellationException) {
++            // Expected
++        }
++    }
++
++    @SuppressLint("RestrictedApi")
++    @Test
++    fun `buildWorkRequest sets matching initialDelay, interval, and constraints`() {
++        val settings = Settings(
++            autoUpdateMode = AutoUpdateMode.SCHEDULED,
++            autoUpdateInterval = 6.hours + 30.minutes,
++            autoUpdateNetwork = UpdateNetwork.ANY,
++            autoUpdateCharging = true,
++            autoUpdateIdle = true,
++        )
++        val request = AutoUpdateWorker.buildWorkRequest(settings)
++        val expectedMillis = (6.hours + 30.minutes).inWholeMilliseconds
++
++        assertEquals(expectedMillis, request.workSpec.intervalDuration)
++        assertEquals(expectedMillis, request.workSpec.initialDelay)
++        assertEquals(NetworkType.CONNECTED, request.workSpec.constraints.requiredNetworkType)
++        assertTrue(request.workSpec.constraints.requiresCharging())
++        assertTrue(request.workSpec.constraints.requiresDeviceIdle())
++        assertTrue(request.workSpec.constraints.requiresBatteryNotLow())
++
++        val tooShort = AutoUpdateWorker.buildWorkRequest(
++            Settings(autoUpdateMode = AutoUpdateMode.SCHEDULED, autoUpdateInterval = 1.minutes),
++        )
++        assertEquals(MIN_WORK_INTERVAL.inWholeMilliseconds, tooShort.workSpec.intervalDuration)
++        assertEquals(MIN_WORK_INTERVAL.inWholeMilliseconds, tooShort.workSpec.initialDelay)
++
++        val tooLong = AutoUpdateWorker.buildWorkRequest(
++            Settings(autoUpdateMode = AutoUpdateMode.SCHEDULED, autoUpdateInterval = 2000.hours),
++        )
++        assertEquals(MAX_WORK_INTERVAL.inWholeMilliseconds, tooLong.workSpec.intervalDuration)
++        assertEquals(MAX_WORK_INTERVAL.inWholeMilliseconds, tooLong.workSpec.initialDelay)
++    }
++
++    @Test
++    fun `scheduleKey returns typed AutoUpdateSchedule and reflects constraints`() {
++        val schedule = AutoUpdateWorker.scheduleKey(
++            Settings(
++                autoUpdateMode = AutoUpdateMode.SCHEDULED,
++                autoUpdateInterval = 5.minutes,
++                autoUpdateNetwork = UpdateNetwork.WIFI_ONLY,
++                autoUpdateCharging = false,
++                autoUpdateIdle = false,
++            ),
++        )
++        assertEquals(
++            AutoUpdateSchedule(
++                mode = AutoUpdateMode.SCHEDULED,
++                interval = MIN_WORK_INTERVAL,
++                network = UpdateNetwork.WIFI_ONLY,
++                charging = false,
++                idle = false,
++            ),
++            schedule,
++        )
++        val constraints = Settings(autoUpdateNetwork = UpdateNetwork.WIFI_ONLY).toAutoUpdateConstraints()
++        assertEquals(NetworkType.UNMETERED, constraints.requiredNetworkType)
++        assertFalse(constraints.requiresCharging())
++        assertFalse(constraints.requiresDeviceIdle())
++        assertTrue(constraints.requiresBatteryNotLow())
 +    }
 +}
 diff --git a/app/src/test/resources/robolectric.properties b/app/src/test/resources/robolectric.properties
-index 2e654df..8a89301 100644
+index 2e654dfe8bb88a1abb75403da919e3883cfd5ceb..8a89301a9b5699f858830928fe50b5b12daf450c 100644
 --- a/app/src/test/resources/robolectric.properties
 +++ b/app/src/test/resources/robolectric.properties
 @@ -3,3 +3,5 @@

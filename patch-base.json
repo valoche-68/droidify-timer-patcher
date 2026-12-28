@@ -1,0 +1,5 @@
+{
+  "base_tag": "v0.7.9",
+  "base_sha": "82553dc6e3993c1e7d2f03621e22af3a0c69095a",
+  "patch_file": "patches/droidify-timer.patch"
+}
