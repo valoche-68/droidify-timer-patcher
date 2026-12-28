@@ -1,5 +1,9 @@
 {
-  "last_upstream_tag": "v0.7.8",
-  "patch_version": "0.1.0",
-  "build_index": 0
+  "last_upstream_tag": "v0.7.9",
+  "last_upstream_sha": "82553dc6e3993c1e7d2f03621e22af3a0c69095a",
+  "patch_version": "0.2.0",
+  "build_index": 0,
+  "last_version_code": 79000,
+  "last_release_tag": "v0.7.9-patch-v0.2.0",
+  "last_apk_sha256": "8259c16e520ed6e96ba84d26e08c31a04cbbca97f0a3aea081bc94cbf6b16061"
 }
